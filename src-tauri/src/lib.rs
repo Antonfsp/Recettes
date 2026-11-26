@@ -263,6 +263,78 @@ pub struct RecipeIngredientLine {
     pub unit: Option<IngredientUnit>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventDateRange {
+    pub start: String,
+    pub end: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CourseInput {
+    pub id: Option<i64>,
+    pub name: String,
+    pub guest_count: Option<i64>,
+    pub position: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Course {
+    pub id: i64,
+    pub name: String,
+    pub guest_count: Option<i64>,
+    pub effective_guest_count: i64,
+    pub position: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MealServiceInput {
+    pub id: Option<i64>,
+    pub name: String,
+    pub date_time: Option<String>,
+    pub guest_count: Option<i64>,
+    pub position: usize,
+    pub courses: Vec<CourseInput>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MealService {
+    pub id: i64,
+    pub name: String,
+    pub date_time: Option<String>,
+    pub guest_count: Option<i64>,
+    pub effective_guest_count: i64,
+    pub position: usize,
+    pub courses: Vec<Course>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventInput {
+    pub id: Option<i64>,
+    pub name: String,
+    pub guest_count: i64,
+    pub meal_services: Vec<MealServiceInput>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub id: i64,
+    pub name: String,
+    pub guest_count: i64,
+    pub date_range: Option<EventDateRange>,
+    pub meal_services: Vec<MealService>,
+}
+
+pub struct EventStore {
+    database_path: PathBuf,
+}
+
 pub struct RecipeStore {
     database_path: PathBuf,
 }
@@ -702,6 +774,246 @@ impl RecipeStore {
     }
 }
 
+impl EventStore {
+    pub fn new(database_path: impl Into<PathBuf>) -> Self {
+        Self {
+            database_path: database_path.into(),
+        }
+    }
+
+    pub fn initialize(&self) -> Result<(), String> {
+        if let Some(parent) = self.database_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        self.connection()?.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                guest_count INTEGER NOT NULL CHECK (guest_count > 0)
+            );
+            CREATE TABLE IF NOT EXISTS meal_services (
+                id INTEGER PRIMARY KEY,
+                event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                date_time TEXT,
+                guest_count INTEGER CHECK (guest_count IS NULL OR guest_count > 0),
+                position INTEGER NOT NULL,
+                UNIQUE (event_id, position)
+            );
+            CREATE TABLE IF NOT EXISTS courses (
+                id INTEGER PRIMARY KEY,
+                meal_service_id INTEGER NOT NULL REFERENCES meal_services(id) ON DELETE CASCADE,
+                name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                guest_count INTEGER CHECK (guest_count IS NULL OR guest_count > 0),
+                position INTEGER NOT NULL,
+                UNIQUE (meal_service_id, position)
+            );
+            ",
+        ).map_err(|error| error.to_string())
+    }
+
+    pub fn save(&self, input: EventInput) -> Result<Event, String> {
+        if input.name.trim().is_empty() {
+            return Err("Event name is required.".into());
+        }
+        if input.guest_count <= 0 {
+            return Err("Event guest count must be a positive whole number.".into());
+        }
+        for service in &input.meal_services {
+            if service.name.trim().is_empty() {
+                return Err("Meal-service name is required.".into());
+            }
+            if service.guest_count.is_some_and(|count| count <= 0) {
+                return Err("Meal-service guest count must be a positive whole number.".into());
+            }
+            for course in &service.courses {
+                if course.name.trim().is_empty() {
+                    return Err("Course name is required.".into());
+                }
+                if course.guest_count.is_some_and(|count| count <= 0) {
+                    return Err("Course guest count must be a positive whole number.".into());
+                }
+            }
+        }
+
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        let event_id = if let Some(id) = input.id {
+            let updated = transaction.execute(
+                "UPDATE events SET name = ?1, guest_count = ?2 WHERE id = ?3",
+                params![input.name.trim(), input.guest_count, id],
+            ).map_err(|error| error.to_string())?;
+            if updated == 0 {
+                return Err("Event not found.".into());
+            }
+            id
+        } else {
+            transaction.execute(
+                "INSERT INTO events (name, guest_count) VALUES (?1, ?2)",
+                params![input.name.trim(), input.guest_count],
+            ).map_err(|error| error.to_string())?;
+            transaction.last_insert_rowid()
+        };
+
+        transaction.execute(
+            "DELETE FROM meal_services WHERE event_id = ?1",
+            [event_id],
+        ).map_err(|error| error.to_string())?;
+
+        for service in &input.meal_services {
+            transaction.execute(
+                "INSERT INTO meal_services
+                 (event_id, name, date_time, guest_count, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    event_id,
+                    service.name.trim(),
+                    service.date_time.as_deref().filter(|value| !value.trim().is_empty()),
+                    service.guest_count,
+                    service.position as i64
+                ],
+            ).map_err(|error| error.to_string())?;
+            let service_id = transaction.last_insert_rowid();
+            for course in &service.courses {
+                transaction.execute(
+                    "INSERT INTO courses
+                     (meal_service_id, name, guest_count, position)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![service_id, course.name.trim(), course.guest_count, course.position as i64],
+                ).map_err(|error| error.to_string())?;
+            }
+        }
+        transaction.commit().map_err(|error| error.to_string())?;
+        Self::load(&connection, event_id)
+    }
+
+    pub fn list(&self) -> Result<Vec<Event>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT id FROM events")
+            .map_err(|error| error.to_string())?;
+        let ids = statement.query_map([], |row| row.get::<_, i64>(0))
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+
+        let mut events = ids.into_iter()
+            .map(|id| Self::load(&connection, id))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        events.sort_by(|left, right| {
+            let left_range = left.date_range.as_ref();
+            let right_range = right.date_range.as_ref();
+            match (left_range, right_range) {
+                (Some(left_range), Some(right_range)) => left_range.start.cmp(&right_range.start)
+                    .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+            }
+        });
+        Ok(events)
+    }
+
+    pub fn delete(&self, id: i64) -> Result<(), String> {
+        let connection = self.connection()?;
+        let deleted = connection.execute("DELETE FROM events WHERE id = ?1", [id])
+            .map_err(|error| error.to_string())?;
+        if deleted == 0 {
+            return Err("Event not found.".into());
+        }
+        Ok(())
+    }
+
+    fn load(connection: &Connection, id: i64) -> Result<Event, String> {
+        let (name, guest_count): (String, i64) = connection.query_row(
+            "SELECT name, guest_count FROM events WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|error| error.to_string())?;
+
+        let mut statement = connection.prepare(
+            "SELECT id, name, date_time, guest_count, position
+             FROM meal_services WHERE event_id = ?1
+             ORDER BY CASE WHEN date_time IS NULL THEN 1 ELSE 0 END,
+                      date_time ASC, position ASC",
+        ).map_err(|error| error.to_string())?;
+        let rows = statement.query_map([id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, usize>(4)?,
+            ))
+        }).map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+
+        let mut dated = Vec::new();
+        let mut undated = Vec::new();
+        let mut meal_services = Vec::new();
+        for (service_id, name, date_time, service_guest_count, position) in rows {
+            let effective_guest_count = service_guest_count.unwrap_or(guest_count);
+            let mut course_statement = connection.prepare(
+                "SELECT id, name, guest_count, position
+                 FROM courses WHERE meal_service_id = ?1 ORDER BY position",
+            ).map_err(|error| error.to_string())?;
+            let courses = course_statement.query_map([service_id], |row| {
+                let course_guest_count = row.get::<_, Option<i64>>(2)?;
+                Ok(Course {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    guest_count: course_guest_count,
+                    effective_guest_count: course_guest_count.unwrap_or(effective_guest_count),
+                    position: row.get(3)?,
+                })
+            }).map_err(|error| error.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+
+            let service = MealService {
+                id: service_id,
+                name,
+                date_time: date_time.clone(),
+                guest_count: service_guest_count,
+                effective_guest_count,
+                position,
+                courses,
+            };
+            if let Some(date) = date_time {
+                dated.push(date);
+            } else {
+                undated.push(());
+            }
+            meal_services.push(service);
+        }
+        let date_range = if dated.is_empty() {
+            None
+        } else {
+            Some(EventDateRange {
+                start: dated.iter().min().unwrap().clone(),
+                end: dated.iter().max().unwrap().clone(),
+            })
+        };
+        let _ = undated;
+        Ok(Event {
+            id,
+            name,
+            guest_count,
+            date_range,
+            meal_services,
+        })
+    }
+
+    fn connection(&self) -> Result<Connection, String> {
+        let connection = Connection::open(&self.database_path).map_err(|error| error.to_string())?;
+        connection.execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(|error| error.to_string())?;
+        Ok(connection)
+    }
+}
+
 struct ValidatedIngredientLine {
     quantity: Option<String>,
     qualitative_amount: Option<String>,
@@ -824,6 +1136,21 @@ fn rename_ingredient(
     store.rename_ingredient(id, &name)
 }
 
+#[tauri::command]
+fn list_events(store: State<'_, EventStore>) -> Result<Vec<Event>, String> {
+    store.list()
+}
+
+#[tauri::command]
+fn save_event(event: EventInput, store: State<'_, EventStore>) -> Result<Event, String> {
+    store.save(event)
+}
+
+#[tauri::command]
+fn delete_event(id: i64, store: State<'_, EventStore>) -> Result<(), String> {
+    store.delete(id)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -832,10 +1159,13 @@ pub fn run() {
             let database_path = data_dir.join("settings.sqlite");
             let settings_store = SettingsStore::new(&database_path);
             settings_store.initialize().map_err(std::io::Error::other)?;
-            let recipe_store = RecipeStore::new(database_path);
+            let recipe_store = RecipeStore::new(&database_path);
             recipe_store.initialize().map_err(std::io::Error::other)?;
+            let event_store = EventStore::new(&database_path);
+            event_store.initialize().map_err(std::io::Error::other)?;
             app.manage(settings_store);
             app.manage(recipe_store);
+            app.manage(event_store);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -845,7 +1175,10 @@ pub fn run() {
             save_recipe,
             list_ingredients,
             create_ingredient,
-            rename_ingredient
+            rename_ingredient,
+            list_events,
+            save_event,
+            delete_event
         ])
         .run(tauri::generate_context!())
         .expect("error while running Recettes");
@@ -854,6 +1187,64 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_persist_meal_services_and_courses_with_guest_count_inheritance() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let store = EventStore::new(temporary_directory.path().join("events.sqlite"));
+        store.initialize().expect("initialize events");
+
+        let saved = store
+            .save(EventInput {
+                id: None,
+                name: "Summer dinner".into(),
+                guest_count: 12,
+                meal_services: vec![
+                    MealServiceInput {
+                        id: None,
+                        name: "Lunch".into(),
+                        date_time: Some("2026-06-20T12:30:00".into()),
+                        guest_count: None,
+                        position: 0,
+                        courses: vec![CourseInput {
+                            id: None,
+                            name: "Starter".into(),
+                            guest_count: Some(10),
+                            position: 0,
+                        }],
+                    },
+                    MealServiceInput {
+                        id: None,
+                        name: "Dinner".into(),
+                        date_time: Some("2026-06-20T19:00:00".into()),
+                        guest_count: Some(8),
+                        position: 1,
+                        courses: vec![],
+                    },
+                ],
+            })
+            .expect("save Event");
+
+        assert_eq!(saved.name, "Summer dinner");
+        assert_eq!(saved.guest_count, 12);
+        assert_eq!(
+            saved.date_range,
+            Some(EventDateRange {
+                start: "2026-06-20T12:30:00".into(),
+                end: "2026-06-20T19:00:00".into(),
+            })
+        );
+        assert_eq!(saved.meal_services[0].effective_guest_count, 12);
+        assert_eq!(saved.meal_services[0].courses[0].effective_guest_count, 10);
+        assert_eq!(saved.meal_services[1].effective_guest_count, 8);
+
+        let reopened_store =
+            EventStore::new(temporary_directory.path().join("events.sqlite"));
+        let reopened = reopened_store
+            .list()
+            .expect("list Events");
+        assert_eq!(reopened, vec![saved]);
+    }
 
     #[test]
     fn user_preferences_persist_in_the_local_sqlite_database() {

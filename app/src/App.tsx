@@ -61,6 +61,51 @@ type RecipeDraft = {
   ingredientLines: RecipeIngredientLineInput[]
 }
 
+type EventCourse = {
+  id: number | null
+  name: string
+  guestCount: string
+  position: number
+}
+
+type EventMealService = {
+  id: number | null
+  name: string
+  dateTime: string
+  guestCount: string
+  position: number
+  courses: EventCourse[]
+}
+
+type EventDraft = {
+  id: number | null
+  name: string
+  guestCount: string
+  mealServices: EventMealService[]
+}
+
+type EventPlan = {
+  id: number
+  name: string
+  guestCount: number
+  dateRange: { start: string; end: string } | null
+  mealServices: Array<{
+    id: number
+    name: string
+    dateTime: string | null
+    guestCount: number | null
+    effectiveGuestCount: number
+    position: number
+    courses: Array<{
+      id: number
+      name: string
+      guestCount: number | null
+      effectiveGuestCount: number
+      position: number
+    }>
+  }>
+}
+
 const copy = {
   en: {
     recipes: 'Recipes',
@@ -140,9 +185,28 @@ const copy = {
     moveDown: 'Move down',
     remove: 'Remove',
     eventEntryTitle: 'Plan an event',
-    eventEntryDescription: 'Event planning will be available in a later milestone.',
+    eventEntryDescription: 'Create an Event plan with Meal services and Courses.',
     backToRecipes: 'Back to recipes',
     backToEvents: 'Back to events',
+    eventName: 'Event name',
+    eventNameRequired: 'Enter an Event name.',
+    defaultGuestCount: 'Default guests',
+    guestCountRequired: 'Enter a positive whole-number guest count.',
+    addMealService: 'Add Meal service',
+    mealServiceName: 'Meal-service name',
+    mealServiceDateTime: 'Date and time',
+    mealServiceGuestCount: 'Meal-service guest count',
+    addCourse: 'Add Course',
+    courseName: 'Course name',
+    courseGuestCount: 'Course guest count',
+    saveEvent: 'Save Event',
+    deleteEvent: 'Delete Event',
+    deleteEventConfirmation: 'Delete this Event and its plan?',
+    noEvents: 'No Events yet',
+    upcomingEvents: 'Upcoming',
+    pastEvents: 'Past',
+    undatedEvents: 'Undated',
+    saveEventError: 'The Event could not be saved.',
   },
   fr: {
     recipes: 'Recettes',
@@ -222,9 +286,28 @@ const copy = {
     moveDown: 'Descendre',
     remove: 'Retirer',
     eventEntryTitle: 'Planifier un événement',
-    eventEntryDescription: 'La planification des événements sera disponible dans une prochaine étape.',
+    eventEntryDescription: 'Créez un plan d’événement avec des services et des cours.',
     backToRecipes: 'Retour aux recettes',
     backToEvents: 'Retour aux événements',
+    eventName: 'Nom de l’événement',
+    eventNameRequired: 'Saisissez un nom d’événement.',
+    defaultGuestCount: 'Invités par défaut',
+    guestCountRequired: 'Saisissez un nombre entier positif d’invités.',
+    addMealService: 'Ajouter un service',
+    mealServiceName: 'Nom du service',
+    mealServiceDateTime: 'Date et heure',
+    mealServiceGuestCount: 'Invités du service',
+    addCourse: 'Ajouter un cours',
+    courseName: 'Nom du cours',
+    courseGuestCount: 'Invités du cours',
+    saveEvent: 'Enregistrer l’événement',
+    deleteEvent: 'Supprimer l’événement',
+    deleteEventConfirmation: 'Supprimer cet événement et son plan ?',
+    noEvents: 'Aucun événement pour le moment',
+    upcomingEvents: 'À venir',
+    pastEvents: 'Passés',
+    undatedEvents: 'Sans date',
+    saveEventError: 'L’événement n’a pas pu être enregistré.',
   },
 } satisfies Record<Language, Record<string, string>>
 
@@ -242,6 +325,9 @@ function App() {
   const [ingredients, setIngredients] = useState<Ingredient[]>([])
   const [recipeSearch, setRecipeSearch] = useState('')
   const [recipeDraft, setRecipeDraft] = useState<RecipeDraft | null>(null)
+  const [events, setEvents] = useState<EventPlan[]>([])
+  const [eventDraft, setEventDraft] = useState<EventDraft | null>(null)
+  const [eventError, setEventError] = useState<string | null>(null)
   const [recipeError, setRecipeError] = useState<string | null>(null)
   const [ingredientName, setIngredientName] = useState('')
   const [editingIngredientId, setEditingIngredientId] = useState<number | null>(null)
@@ -292,6 +378,20 @@ function App() {
         if (active) setError(copy[getSystemLanguage()].loadIngredientsError)
       })
 
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    invoke<EventPlan[]>('list_events')
+      .then((loadedEvents) => {
+        if (active) setEvents(loadedEvents)
+      })
+      .catch(() => {
+        if (active) setEventError(copy[getSystemLanguage()].saveEventError)
+      })
     return () => {
       active = false
     }
@@ -391,6 +491,79 @@ function App() {
     } finally {
       setSavingRecipe(false)
     }
+  }
+
+  function openEventForm(event?: EventPlan) {
+    setEventError(null)
+    setEventDraft(event
+      ? {
+          id: event.id,
+          name: event.name,
+          guestCount: event.guestCount.toString(),
+          mealServices: event.mealServices.map((service) => ({
+            id: service.id,
+            name: service.name,
+            dateTime: service.dateTime ?? '',
+            guestCount: service.guestCount?.toString() ?? '',
+            position: service.position,
+            courses: service.courses.map((course) => ({
+              id: course.id,
+              name: course.name,
+              guestCount: course.guestCount?.toString() ?? '',
+              position: course.position,
+            })),
+          })),
+        }
+      : { id: null, name: '', guestCount: '1', mealServices: [] })
+    setActiveScreen('new-event')
+  }
+
+  async function handleSaveEvent(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!eventDraft) return
+    if (!eventDraft.name.trim()) {
+      setEventError(text.eventNameRequired)
+      return
+    }
+    const guestCount = Number(eventDraft.guestCount)
+    if (!Number.isInteger(guestCount) || guestCount <= 0) {
+      setEventError(text.guestCountRequired)
+      return
+    }
+    try {
+      const saved = await invoke<EventPlan>('save_event', {
+        event: {
+          id: eventDraft.id,
+          name: eventDraft.name,
+          guestCount,
+          mealServices: eventDraft.mealServices.map((service) => ({
+            id: service.id,
+            name: service.name,
+            dateTime: service.dateTime || null,
+            guestCount: service.guestCount ? Number(service.guestCount) : null,
+            position: service.position,
+            courses: service.courses.map((course) => ({
+              id: course.id,
+              name: course.name,
+              guestCount: course.guestCount ? Number(course.guestCount) : null,
+              position: course.position,
+            })),
+          })),
+        },
+      })
+      setEvents((current) => [...current.filter((item) => item.id !== saved.id), saved])
+      setEventDraft(null)
+      setEventError(null)
+      setActiveScreen('events')
+    } catch {
+      setEventError(text.saveEventError)
+    }
+  }
+
+  async function handleDeleteEvent(eventId: number) {
+    if (!window.confirm(text.deleteEventConfirmation)) return
+    await invoke('delete_event', { id: eventId })
+    setEvents((current) => current.filter((event) => event.id !== eventId))
   }
 
   async function createIngredient(name: string): Promise<Ingredient> {
@@ -522,7 +695,7 @@ function App() {
                   <span aria-hidden="true">＋</span>
                   {text.addRecipe}
                 </button>
-                <button type="button" className="button button-secondary" onClick={() => setActiveScreen('new-event')}>
+                <button type="button" className="button button-secondary" onClick={() => openEventForm()}>
                   {text.planEvent}
                   <span aria-hidden="true">→</span>
                 </button>
@@ -719,15 +892,63 @@ function App() {
               <p className="eyebrow">{language === 'fr' ? 'VOS PROJETS' : 'YOUR PLANS'}</p>
               <h1 id="page-title">{text.events}</h1>
             </div>
-            <div className="section-empty">
-              <div className="section-icon" aria-hidden="true">◇</div>
-              <h2>{text.eventsTitle}</h2>
-              <p>{text.eventsDescription}</p>
-              <button type="button" className="button button-secondary" onClick={() => setActiveScreen('new-event')}>
-                {text.planEvent}
-              </button>
-              <p className="local-notice">{text.localNotice}</p>
-            </div>
+            {events.length === 0 ? (
+              <div className="section-empty">
+                <div className="section-icon" aria-hidden="true">◇</div>
+                <h2>{text.eventsTitle}</h2>
+                <p>{text.eventsDescription}</p>
+                <button type="button" className="button button-secondary" onClick={() => openEventForm()}>
+                  {text.planEvent}
+                </button>
+                <p className="local-notice">{text.localNotice}</p>
+              </div>
+            ) : (
+              <div className="event-list">
+                <button type="button" className="button button-primary" onClick={() => openEventForm()}>
+                  {text.planEvent}
+                </button>
+                {[
+                  {
+                    title: text.upcomingEvents,
+                    items: events
+                      .filter((event) => event.dateRange && new Date(event.dateRange.start).getTime() >= Date.now())
+                      .sort((left, right) => left.dateRange!.start.localeCompare(right.dateRange!.start)),
+                  },
+                  {
+                    title: text.pastEvents,
+                    items: events
+                      .filter((event) => event.dateRange && new Date(event.dateRange.end).getTime() < Date.now())
+                      .sort((left, right) => right.dateRange!.start.localeCompare(left.dateRange!.start)),
+                  },
+                  {
+                    title: text.undatedEvents,
+                    items: events.filter((event) => !event.dateRange),
+                  },
+                ].map((group) => group.items.length > 0 && (
+                  <section key={group.title}>
+                    <h2>{group.title}</h2>
+                    {group.items.map((event) => (
+                      <article className="event-card" key={event.id}>
+                        <h3>{event.name}</h3>
+                        {event.dateRange && <p>{event.dateRange.start} – {event.dateRange.end}</p>}
+                        {event.mealServices.map((service) => (
+                          <div key={service.id}>
+                            <h4>{service.name}</h4>
+                            {service.courses.map((course) => <p key={course.id}>{course.name}</p>)}
+                          </div>
+                        ))}
+                        <button type="button" className="button button-secondary" onClick={() => handleDeleteEvent(event.id)}>
+                          {text.deleteEvent}
+                        </button>
+                        <button type="button" className="button button-secondary" onClick={() => openEventForm(event)}>
+                          {language === 'fr' ? 'Modifier l’événement' : 'Edit Event'}
+                        </button>
+                      </article>
+                    ))}
+                  </section>
+                ))}
+              </div>
+            )}
           </section>
         )}
 
@@ -737,12 +958,159 @@ function App() {
               <p className="eyebrow">{text.events}</p>
               <h1 id="page-title">{text.eventEntryTitle}</h1>
             </div>
-            <div className="section-empty">
-              <p>{text.eventEntryDescription}</p>
-              <button type="button" className="button button-secondary" onClick={() => setActiveScreen('events')}>
-                {text.backToEvents}
-              </button>
-            </div>
+            {eventDraft && (
+              <form className="event-form" onSubmit={handleSaveEvent}>
+                <label>
+                  <span>{text.eventName}</span>
+                  <input
+                    required
+                    value={eventDraft.name}
+                    onChange={(change) => setEventDraft({ ...eventDraft, name: change.target.value })}
+                  />
+                </label>
+                <label>
+                  <span>{text.defaultGuestCount}</span>
+                  <input
+                    required
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={eventDraft.guestCount}
+                    onChange={(change) => setEventDraft({ ...eventDraft, guestCount: change.target.value })}
+                  />
+                </label>
+                {eventDraft.mealServices.map((service, serviceIndex) => (
+                  <fieldset key={serviceIndex}>
+                    <legend>{text.addMealService}</legend>
+                    <label>
+                      <span>{text.mealServiceName}</span>
+                      <input
+                        value={service.name}
+                        onChange={(change) => setEventDraft({
+                          ...eventDraft,
+                          mealServices: eventDraft.mealServices.map((item, index) =>
+                            index === serviceIndex ? { ...item, name: change.target.value } : item),
+                        })}
+                      />
+                    </label>
+                    <label>
+                      <span>{text.mealServiceDateTime}</span>
+                      <input
+                        type="datetime-local"
+                        value={service.dateTime}
+                        onChange={(change) => setEventDraft({
+                          ...eventDraft,
+                          mealServices: eventDraft.mealServices.map((item, index) =>
+                            index === serviceIndex ? { ...item, dateTime: change.target.value } : item),
+                        })}
+                      />
+                    </label>
+                    <label>
+                      <span>{text.mealServiceGuestCount}</span>
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        value={service.guestCount}
+                        onChange={(change) => setEventDraft({
+                          ...eventDraft,
+                          mealServices: eventDraft.mealServices.map((item, index) =>
+                            index === serviceIndex ? { ...item, guestCount: change.target.value } : item),
+                        })}
+                      />
+                    </label>
+                    {service.courses.map((course, courseIndex) => (
+                      <label key={courseIndex}>
+                        <span>{text.courseName}</span>
+                        <input
+                          value={course.name}
+                          onChange={(change) => setEventDraft({
+                            ...eventDraft,
+                            mealServices: eventDraft.mealServices.map((item, index) =>
+                              index === serviceIndex ? {
+                                ...item,
+                                courses: item.courses.map((entry, entryIndex) =>
+                                  entryIndex === courseIndex ? { ...entry, name: change.target.value } : entry),
+                              } : item),
+                          })}
+                        />
+                      </label>
+                    ))}
+                    <div className="form-actions">
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        disabled={serviceIndex === 0}
+                        onClick={() => setEventDraft({
+                          ...eventDraft,
+                          mealServices: eventDraft.mealServices
+                            .map((item, index) => {
+                              if (index === serviceIndex - 1) return { ...item, position: serviceIndex }
+                              if (index === serviceIndex) return { ...item, position: serviceIndex - 1 }
+                              return item
+                            })
+                            .sort((left, right) => left.position - right.position),
+                        })}
+                      >
+                        {language === 'fr' ? 'Monter le service' : 'Move service up'}
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        disabled={serviceIndex === eventDraft.mealServices.length - 1}
+                        onClick={() => setEventDraft({
+                          ...eventDraft,
+                          mealServices: eventDraft.mealServices
+                            .map((item, index) => {
+                              if (index === serviceIndex) return { ...item, position: serviceIndex + 1 }
+                              if (index === serviceIndex + 1) return { ...item, position: serviceIndex }
+                              return item
+                            })
+                            .sort((left, right) => left.position - right.position),
+                        })}
+                      >
+                        {language === 'fr' ? 'Descendre le service' : 'Move service down'}
+                      </button>
+                    </div>
+                    <button type="button" className="button button-secondary" onClick={() => setEventDraft({
+                      ...eventDraft,
+                      mealServices: eventDraft.mealServices.map((item, index) =>
+                        index === serviceIndex ? {
+                          ...item,
+                          courses: [...item.courses, {
+                            id: null,
+                            name: '',
+                            guestCount: '',
+                            position: item.courses.length,
+                          }],
+                        } : item),
+                    })}>
+                      {text.addCourse}
+                    </button>
+                  </fieldset>
+                ))}
+                <button type="button" className="button button-secondary" onClick={() => setEventDraft({
+                  ...eventDraft,
+                  mealServices: [...eventDraft.mealServices, {
+                    id: null,
+                    name: '',
+                    dateTime: '',
+                    guestCount: '',
+                    position: eventDraft.mealServices.length,
+                    courses: [],
+                  }],
+                })}>
+                  {text.addMealService}
+                </button>
+                {eventError && <p className="form-error" role="alert">{eventError}</p>}
+                <div className="form-actions">
+                  <button type="submit" className="button button-primary">{text.saveEvent}</button>
+                  <button type="button" className="button button-secondary" onClick={() => setActiveScreen('events')}>
+                    {text.backToEvents}
+                  </button>
+                </div>
+              </form>
+            )}
           </section>
         )}
 

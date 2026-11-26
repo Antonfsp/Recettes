@@ -108,6 +108,26 @@ function installTemporarySettingsDatabase() {
       unit_value TEXT,
       PRIMARY KEY (recipe_id, position)
     );
+    CREATE TABLE events (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      guest_count INTEGER NOT NULL
+    );
+    CREATE TABLE meal_services (
+      id INTEGER PRIMARY KEY,
+      event_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      date_time TEXT,
+      guest_count INTEGER,
+      position INTEGER NOT NULL
+    );
+    CREATE TABLE courses (
+      id INTEGER PRIMARY KEY,
+      meal_service_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      guest_count INTEGER,
+      position INTEGER NOT NULL
+    );
   `)
 }
 
@@ -264,6 +284,104 @@ function installTauriSettingsBridge() {
 
     if (command === 'list_ingredients') {
       return database.prepare('SELECT id, name FROM ingredients ORDER BY name COLLATE NOCASE').all()
+    }
+
+    if (command === 'list_events') {
+      const eventRows = database.prepare(
+        'SELECT id, name, guest_count AS guestCount FROM events',
+      ).all() as Array<{ id: number; name: string; guestCount: number }>
+      return eventRows.map((event) => {
+        const mealRows = database.prepare(
+          `SELECT id, name, date_time AS dateTime, guest_count AS guestCount, position
+           FROM meal_services WHERE event_id = ? ORDER BY position`,
+        ).all(event.id) as Array<{
+          id: number
+          name: string
+          dateTime: string | null
+          guestCount: number | null
+          position: number
+        }>
+        const mealServices = mealRows.map((service) => ({
+          ...service,
+          effectiveGuestCount: service.guestCount ?? event.guestCount,
+          courses: database.prepare(
+            `SELECT id, name, guest_count AS guestCount, position
+             FROM courses WHERE meal_service_id = ? ORDER BY position`,
+          ).all(service.id).map((course: any) => ({
+            ...course,
+            effectiveGuestCount: course.guestCount ?? service.guestCount ?? event.guestCount,
+          })),
+        }))
+        const dated = mealServices.map((service) => service.dateTime).filter(Boolean) as string[]
+        return {
+          id: event.id,
+          name: event.name,
+          guestCount: event.guestCount,
+          dateRange: dated.length ? { start: dated.sort()[0], end: dated.sort().at(-1)! } : null,
+          mealServices,
+        }
+      })
+    }
+
+    if (command === 'save_event') {
+      const { event } = args as { event: any }
+      let eventId = event.id
+      if (eventId === null) {
+        eventId = Number(database.prepare(
+          'INSERT INTO events (name, guest_count) VALUES (?, ?)',
+        ).run(event.name.trim(), event.guestCount).lastInsertRowid)
+      } else {
+        database.prepare(
+          'UPDATE events SET name = ?, guest_count = ? WHERE id = ?',
+        ).run(event.name.trim(), event.guestCount, eventId)
+        database.prepare(
+          'DELETE FROM meal_services WHERE event_id = ?',
+        ).run(eventId)
+      }
+      for (const service of event.mealServices) {
+        const serviceId = Number(database.prepare(
+          `INSERT INTO meal_services
+           (event_id, name, date_time, guest_count, position)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(eventId, service.name.trim(), service.dateTime, service.guestCount, service.position).lastInsertRowid)
+        for (const course of service.courses) {
+          database.prepare(
+            `INSERT INTO courses
+             (meal_service_id, name, guest_count, position)
+             VALUES (?, ?, ?, ?)`,
+          ).run(serviceId, course.name.trim(), course.guestCount, course.position)
+        }
+      }
+      const savedEvent = database.prepare(
+        'SELECT id, name, guest_count AS guestCount FROM events WHERE id = ?',
+      ).get(eventId) as { id: number; name: string; guestCount: number }
+      return {
+        ...savedEvent,
+        dateRange: null,
+        mealServices: event.mealServices.map((service: any, serviceIndex: number) => ({
+          id: serviceIndex + 1,
+          name: service.name,
+          dateTime: service.dateTime || null,
+          guestCount: service.guestCount,
+          effectiveGuestCount: service.guestCount ?? savedEvent.guestCount,
+          position: service.position,
+          courses: service.courses.map((course: any, courseIndex: number) => ({
+            id: courseIndex + 1,
+            name: course.name,
+            guestCount: course.guestCount,
+            effectiveGuestCount: course.guestCount ?? service.guestCount ?? savedEvent.guestCount,
+            position: course.position,
+          })),
+        })),
+      }
+    }
+
+    if (command === 'delete_event') {
+      const { id } = args as { id: number }
+      database.prepare('DELETE FROM courses WHERE meal_service_id IN (SELECT id FROM meal_services WHERE event_id = ?)').run(id)
+      database.prepare('DELETE FROM meal_services WHERE event_id = ?').run(id)
+      database.prepare('DELETE FROM events WHERE id = ?').run(id)
+      return undefined
     }
 
     if (command === 'create_ingredient') {
@@ -509,6 +627,26 @@ describe('first-run experience', () => {
       await user.click(screen.getByRole('button', { name: 'Recettes' }))
       expect(await screen.findByText('1 feuille')).toBeVisible()
     })
+  })
+
+  it('creates an Event with a named Meal service and Course', async () => {
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recettes' })
+
+    await user.click(screen.getByRole('button', { name: 'Événements' }))
+    await user.click(screen.getByRole('button', { name: 'Planifier un événement' }))
+    await user.type(screen.getByRole('textbox', { name: 'Nom de l’événement' }), 'Dîner d’été')
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Invités par défaut' }), { target: { value: '12' } })
+    await user.click(screen.getByRole('button', { name: 'Ajouter un service' }))
+    await user.type(screen.getByRole('textbox', { name: 'Nom du service' }), 'Dîner')
+    await user.click(screen.getByRole('button', { name: 'Ajouter un cours' }))
+    await user.type(screen.getByRole('textbox', { name: 'Nom du cours' }), 'Plat')
+    await user.click(screen.getByRole('button', { name: 'Enregistrer l’événement' }))
+
+    expect(await screen.findByRole('heading', { name: 'Dîner d’été' })).toBeVisible()
+    expect(screen.getByText('Dîner')).toBeVisible()
+    expect(screen.getByText('Plat')).toBeVisible()
   })
 
   it('opens the recipe and event entry points from first-run actions', async () => {
