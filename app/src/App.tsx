@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import './App.css'
 
@@ -9,6 +9,30 @@ type Screen = 'recipes' | 'events' | 'settings' | 'new-recipe' | 'new-event'
 type Settings = {
   languagePreference: 'system' | Language
   themePreference: Theme
+}
+
+type Recipe = {
+  id: number
+  title: string
+  description: string | null
+  yield: number | null
+  prepTimeMinutes: number | null
+  cookTimeMinutes: number | null
+  steps: string[]
+  tags: string[]
+  ingredientLineCount: number
+  isComplete: boolean
+}
+
+type RecipeDraft = {
+  id: number | null
+  title: string
+  description: string
+  yield: string
+  prepTimeMinutes: string
+  cookTimeMinutes: string
+  steps: string
+  tags: string
 }
 
 const copy = {
@@ -36,7 +60,27 @@ const copy = {
     loadError: 'The application settings could not be loaded.',
     saveError: 'Your settings could not be saved.',
     recipeEntryTitle: 'Add a recipe',
-    recipeEntryDescription: 'Recipe editing will be available in a later milestone.',
+    editRecipe: 'Edit recipe',
+    title: 'Title',
+    titleRequired: 'Enter a recipe title.',
+    description: 'Description',
+    yield: 'Yield (servings)',
+    servings: 'servings',
+    prepTimeLabel: 'Prep',
+    cookTimeLabel: 'Cook',
+    minutesShort: 'min',
+    preparationTime: 'Preparation time (minutes)',
+    cookingTime: 'Cooking time (minutes)',
+    preparationSteps: 'Preparation steps (one per line)',
+    tags: 'Tags (comma-separated)',
+    saveRecipe: 'Save recipe',
+    cancel: 'Cancel',
+    incomplete: 'Incomplete',
+    complete: 'Complete',
+    searchRecipes: 'Search recipes',
+    noSearchResults: 'No recipes match your search.',
+    loadRecipesError: 'The recipe library could not be loaded.',
+    saveRecipeError: 'The recipe could not be saved.',
     eventEntryTitle: 'Plan an event',
     eventEntryDescription: 'Event planning will be available in a later milestone.',
     backToRecipes: 'Back to recipes',
@@ -66,7 +110,27 @@ const copy = {
     loadError: 'Les paramètres de l’application n’ont pas pu être chargés.',
     saveError: 'Les paramètres n’ont pas pu être enregistrés.',
     recipeEntryTitle: 'Ajouter une recette',
-    recipeEntryDescription: 'La création de recettes sera disponible dans une prochaine étape.',
+    editRecipe: 'Modifier la recette',
+    title: 'Titre',
+    titleRequired: 'Saisissez un titre de recette.',
+    description: 'Description',
+    yield: 'Rendement (parts)',
+    servings: 'parts',
+    prepTimeLabel: 'Préparation',
+    cookTimeLabel: 'Cuisson',
+    minutesShort: 'min',
+    preparationTime: 'Préparation (minutes)',
+    cookingTime: 'Cuisson (minutes)',
+    preparationSteps: 'Étapes de préparation (une par ligne)',
+    tags: 'Mots-clés (séparés par des virgules)',
+    saveRecipe: 'Enregistrer la recette',
+    cancel: 'Annuler',
+    incomplete: 'Incomplète',
+    complete: 'Complète',
+    searchRecipes: 'Rechercher des recettes',
+    noSearchResults: 'Aucune recette ne correspond à votre recherche.',
+    loadRecipesError: 'La bibliothèque de recettes n’a pas pu être chargée.',
+    saveRecipeError: 'La recette n’a pas pu être enregistrée.',
     eventEntryTitle: 'Planifier un événement',
     eventEntryDescription: 'La planification des événements sera disponible dans une prochaine étape.',
     backToRecipes: 'Retour aux recettes',
@@ -80,6 +144,11 @@ function getSystemLanguage(): Language {
 
 function App() {
   const [settings, setSettings] = useState<Settings | null>(null)
+  const [recipes, setRecipes] = useState<Recipe[]>([])
+  const [recipeSearch, setRecipeSearch] = useState('')
+  const [recipeDraft, setRecipeDraft] = useState<RecipeDraft | null>(null)
+  const [recipeError, setRecipeError] = useState<string | null>(null)
+  const [savingRecipe, setSavingRecipe] = useState(false)
   const [activeScreen, setActiveScreen] = useState<Screen>('recipes')
   const [systemDark, setSystemDark] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -92,6 +161,21 @@ function App() {
       })
       .catch(() => {
         if (active) setError(copy[getSystemLanguage()].loadError)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    invoke<Recipe[]>('list_recipes')
+      .then((loadedRecipes) => {
+        if (active) setRecipes(loadedRecipes)
+      })
+      .catch(() => {
+        if (active) setError(copy[getSystemLanguage()].loadRecipesError)
       })
 
     return () => {
@@ -118,6 +202,75 @@ function App() {
         : 'light'
       : settings?.themePreference ?? (systemDark ? 'dark' : 'light')
   const text = copy[language]
+  const filteredRecipes = [...recipes]
+    .sort((left, right) => left.title.localeCompare(right.title, language, { sensitivity: 'base' }))
+    .filter((recipe) =>
+      recipe.title.toLocaleLowerCase().includes(recipeSearch.trim().toLocaleLowerCase()),
+    )
+
+  function openRecipeForm(recipe?: Recipe) {
+    setRecipeError(null)
+    setRecipeDraft(recipe
+      ? {
+          id: recipe.id,
+          title: recipe.title,
+          description: recipe.description ?? '',
+          yield: recipe.yield?.toString() ?? '',
+          prepTimeMinutes: recipe.prepTimeMinutes?.toString() ?? '',
+          cookTimeMinutes: recipe.cookTimeMinutes?.toString() ?? '',
+          steps: recipe.steps.join('\n'),
+          tags: recipe.tags.join(', '),
+        }
+      : {
+          id: null,
+          title: '',
+          description: '',
+          yield: '',
+          prepTimeMinutes: '',
+          cookTimeMinutes: '',
+          steps: '',
+          tags: '',
+        })
+    setActiveScreen('new-recipe')
+  }
+
+  async function handleSaveRecipe(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!recipeDraft) return
+    if (!recipeDraft.title.trim()) {
+      setRecipeError(text.titleRequired)
+      return
+    }
+
+    setSavingRecipe(true)
+    setRecipeError(null)
+    const optionalNumber = (value: string) => value === '' ? null : Number(value)
+    try {
+      const savedRecipe = await invoke<Recipe>('save_recipe', {
+        recipe: {
+          ...recipeDraft,
+          description: recipeDraft.description || null,
+          yield: optionalNumber(recipeDraft.yield),
+          prepTimeMinutes: optionalNumber(recipeDraft.prepTimeMinutes),
+          cookTimeMinutes: optionalNumber(recipeDraft.cookTimeMinutes),
+          steps: recipeDraft.steps.split('\n').map((step) => step.trim()).filter(Boolean),
+          tags: recipeDraft.tags.split(',').map((tag) => tag.trim()).filter(Boolean),
+        },
+      })
+      setRecipes((current) => {
+        const updated = current.filter((recipe) => recipe.id !== savedRecipe.id)
+        updated.push(savedRecipe)
+        return updated
+      })
+      setRecipeSearch('')
+      setRecipeDraft(null)
+      setActiveScreen('recipes')
+    } catch {
+      setRecipeError(text.saveRecipeError)
+    } finally {
+      setSavingRecipe(false)
+    }
+  }
 
   useEffect(() => {
     document.documentElement.lang = language
@@ -175,13 +328,14 @@ function App() {
               <p className="eyebrow">{language === 'fr' ? 'VOTRE COLLECTION' : 'YOUR COLLECTION'}</p>
               <h1 id="page-title">{text.recipes}</h1>
             </div>
+            {recipes.length === 0 && (
             <div className="welcome-card">
               <div className="welcome-mark" aria-hidden="true">R</div>
               <p className="eyebrow">{language === 'fr' ? 'BIENVENUE DANS RECETTES' : 'WELCOME TO RECETTES'}</p>
               <h2>{text.emptyTitle}</h2>
               <p className="welcome-description">{text.emptyDescription}</p>
               <div className="welcome-actions">
-                <button type="button" className="button button-primary" onClick={() => setActiveScreen('new-recipe')}>
+                <button type="button" className="button button-primary" onClick={() => openRecipeForm()}>
                   <span aria-hidden="true">＋</span>
                   {text.addRecipe}
                 </button>
@@ -195,7 +349,18 @@ function App() {
                 {text.localNotice}
               </p>
             </div>
-            <p className="empty-list-label">{text.noRecipes}</p>
+            )}
+            {recipes.length === 0 && <p className="empty-list-label">{text.noRecipes}</p>}
+            {recipes.length > 0 && (
+              <RecipeList
+                recipes={filteredRecipes}
+                search={recipeSearch}
+                text={text}
+                onSearchChange={setRecipeSearch}
+                onAdd={() => openRecipeForm()}
+                onEdit={openRecipeForm}
+              />
+            )}
           </section>
         )}
 
@@ -203,14 +368,92 @@ function App() {
           <section aria-labelledby="page-title">
             <div className="page-heading">
               <p className="eyebrow">{text.recipes}</p>
-              <h1 id="page-title">{text.recipeEntryTitle}</h1>
+              <h1 id="page-title">{recipeDraft?.id ? text.editRecipe : text.recipeEntryTitle}</h1>
             </div>
-            <div className="section-empty">
-              <p>{text.recipeEntryDescription}</p>
-              <button type="button" className="button button-secondary" onClick={() => setActiveScreen('recipes')}>
-                {text.backToRecipes}
-              </button>
-            </div>
+            {recipeDraft && (
+              <form className="recipe-form" onSubmit={handleSaveRecipe}>
+                <label>
+                  <span>{text.title}</span>
+                  <input
+                    autoFocus
+                    required
+                    value={recipeDraft.title}
+                    onChange={(event) => setRecipeDraft({ ...recipeDraft, title: event.target.value })}
+                  />
+                </label>
+                <label>
+                  <span>{text.description}</span>
+                  <textarea
+                    rows={3}
+                    value={recipeDraft.description}
+                    onChange={(event) => setRecipeDraft({ ...recipeDraft, description: event.target.value })}
+                  />
+                </label>
+                <div className="recipe-form-grid">
+                  <label>
+                    <span>{text.yield}</span>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={recipeDraft.yield}
+                      onChange={(event) => setRecipeDraft({ ...recipeDraft, yield: event.target.value })}
+                    />
+                  </label>
+                  <label>
+                    <span>{text.preparationTime}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={recipeDraft.prepTimeMinutes}
+                      onChange={(event) => setRecipeDraft({ ...recipeDraft, prepTimeMinutes: event.target.value })}
+                    />
+                  </label>
+                  <label>
+                    <span>{text.cookingTime}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={recipeDraft.cookTimeMinutes}
+                      onChange={(event) => setRecipeDraft({ ...recipeDraft, cookTimeMinutes: event.target.value })}
+                    />
+                  </label>
+                </div>
+                <label>
+                  <span>{text.preparationSteps}</span>
+                  <textarea
+                    rows={5}
+                    value={recipeDraft.steps}
+                    onChange={(event) => setRecipeDraft({ ...recipeDraft, steps: event.target.value })}
+                  />
+                </label>
+                <label>
+                  <span>{text.tags}</span>
+                  <input
+                    value={recipeDraft.tags}
+                    onChange={(event) => setRecipeDraft({ ...recipeDraft, tags: event.target.value })}
+                  />
+                </label>
+                {recipeError && <p className="recipe-error" role="alert">{recipeError}</p>}
+                <div className="recipe-form-actions">
+                  <button type="submit" className="button button-primary" disabled={savingRecipe}>
+                    {text.saveRecipe}
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => {
+                      setRecipeDraft(null)
+                      setActiveScreen('recipes')
+                    }}
+                  >
+                    {text.cancel}
+                  </button>
+                </div>
+              </form>
+            )}
           </section>
         )}
 
@@ -292,6 +535,86 @@ function App() {
           </section>
         )}
       </main>
+    </div>
+  )
+}
+
+type RecipeListText = (typeof copy)[Language]
+
+function RecipeList({
+  recipes,
+  search,
+  text,
+  onSearchChange,
+  onAdd,
+  onEdit,
+}: {
+  recipes: Recipe[]
+  search: string
+  text: RecipeListText
+  onSearchChange: (value: string) => void
+  onAdd: () => void
+  onEdit: (recipe?: Recipe) => void
+}) {
+  return (
+    <div className="recipe-library">
+      <div className="recipe-library-toolbar">
+        <label className="recipe-search">
+          <span>{text.searchRecipes}</span>
+          <input
+            type="search"
+            aria-label={text.searchRecipes}
+            value={search}
+            onChange={(event) => onSearchChange(event.target.value)}
+          />
+        </label>
+        <button type="button" className="button button-primary" onClick={onAdd}>
+          {text.addRecipe}
+        </button>
+      </div>
+      {recipes.length === 0 ? (
+        <p className="recipe-no-results">{text.noSearchResults}</p>
+      ) : (
+        <div className="recipe-cards">
+          {recipes.map((recipe) => (
+            <article className="recipe-card" key={recipe.id}>
+              <div className="recipe-card-heading">
+                <div>
+                  <h2>{recipe.title}</h2>
+                  <p className={recipe.isComplete ? 'recipe-status' : 'recipe-status incomplete'}>
+                    {recipe.isComplete ? text.complete : text.incomplete}
+                  </p>
+                </div>
+                <button type="button" className="button button-secondary" onClick={() => onEdit(recipe)}>
+                  {text.editRecipe}
+                </button>
+              </div>
+              {recipe.description && <p className="recipe-description">{recipe.description}</p>}
+              {(recipe.yield !== null || recipe.prepTimeMinutes !== null || recipe.cookTimeMinutes !== null) && (
+                <p className="recipe-facts">
+                  {recipe.yield !== null && <span>{recipe.yield} {text.servings}</span>}
+                  {recipe.prepTimeMinutes !== null && (
+                    <span>{text.prepTimeLabel}: {recipe.prepTimeMinutes} {text.minutesShort}</span>
+                  )}
+                  {recipe.cookTimeMinutes !== null && (
+                    <span>{text.cookTimeLabel}: {recipe.cookTimeMinutes} {text.minutesShort}</span>
+                  )}
+                </p>
+              )}
+              {recipe.steps.length > 0 && (
+                <ol className="recipe-steps" aria-label={text.preparationSteps}>
+                  {recipe.steps.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}
+                </ol>
+              )}
+              {recipe.tags.length > 0 && (
+                <ul className="recipe-tags" aria-label={text.tags}>
+                  {recipe.tags.map((tag, index) => <li key={`${tag}-${index}`}>{tag}</li>)}
+                </ul>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

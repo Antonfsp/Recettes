@@ -134,6 +134,265 @@ impl SettingsStore {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipeInput {
+    pub id: Option<i64>,
+    pub title: String,
+    pub description: Option<String>,
+    #[serde(rename = "yield")]
+    pub recipe_yield: Option<i64>,
+    pub prep_time_minutes: Option<i64>,
+    pub cook_time_minutes: Option<i64>,
+    pub steps: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recipe {
+    pub id: i64,
+    pub title: String,
+    pub description: Option<String>,
+    #[serde(rename = "yield")]
+    pub recipe_yield: Option<i64>,
+    pub prep_time_minutes: Option<i64>,
+    pub cook_time_minutes: Option<i64>,
+    pub steps: Vec<String>,
+    pub tags: Vec<String>,
+    pub ingredient_line_count: usize,
+    pub is_complete: bool,
+}
+
+pub struct RecipeStore {
+    database_path: PathBuf,
+}
+
+impl RecipeStore {
+    pub fn new(database_path: impl Into<PathBuf>) -> Self {
+        Self {
+            database_path: database_path.into(),
+        }
+    }
+
+    pub fn initialize(&self) -> Result<(), String> {
+        if let Some(parent) = self.database_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+
+        self.connection()?
+            .execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS recipes (
+                    id INTEGER PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    description TEXT,
+                    recipe_yield INTEGER CHECK (recipe_yield IS NULL OR recipe_yield > 0),
+                    prep_time_minutes INTEGER CHECK (prep_time_minutes IS NULL OR prep_time_minutes >= 0),
+                    cook_time_minutes INTEGER CHECK (cook_time_minutes IS NULL OR cook_time_minutes >= 0)
+                );
+                CREATE TABLE IF NOT EXISTS recipe_steps (
+                    recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    PRIMARY KEY (recipe_id, position)
+                );
+                CREATE TABLE IF NOT EXISTS recipe_tags (
+                    recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    PRIMARY KEY (recipe_id, position)
+                );
+                ",
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn list(&self, query: Option<&str>) -> Result<Vec<Recipe>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT id FROM recipes")
+            .map_err(|error| error.to_string())?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+
+        let mut recipes = ids
+            .into_iter()
+            .map(|id| Self::load(&connection, id))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if let Some(query) = query.map(str::trim).filter(|query| !query.is_empty()) {
+            let query = query.to_lowercase();
+            recipes.retain(|recipe| recipe.title.to_lowercase().contains(&query));
+        }
+
+        Ok(recipes)
+    }
+
+    pub fn save(&self, input: RecipeInput) -> Result<Recipe, String> {
+        if input.title.trim().is_empty() {
+            return Err("Recipe title is required.".into());
+        }
+        if input
+            .recipe_yield
+            .is_some_and(|yield_count| yield_count <= 0)
+        {
+            return Err("Recipe yield must be a positive whole number.".into());
+        }
+        if input
+            .prep_time_minutes
+            .into_iter()
+            .chain(input.cook_time_minutes)
+            .any(|minutes| minutes < 0)
+        {
+            return Err("Recipe times cannot be negative.".into());
+        }
+
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+
+        let id = if let Some(id) = input.id {
+            let updated = transaction
+                .execute(
+                    "UPDATE recipes
+                     SET title = ?1, description = ?2, recipe_yield = ?3,
+                         prep_time_minutes = ?4, cook_time_minutes = ?5
+                     WHERE id = ?6",
+                    params![
+                        input.title,
+                        input.description,
+                        input.recipe_yield,
+                        input.prep_time_minutes,
+                        input.cook_time_minutes,
+                        id
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+            if updated == 0 {
+                return Err("Recipe not found.".into());
+            }
+            id
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO recipes
+                     (title, description, recipe_yield, prep_time_minutes, cook_time_minutes)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        input.title,
+                        input.description,
+                        input.recipe_yield,
+                        input.prep_time_minutes,
+                        input.cook_time_minutes
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction.last_insert_rowid()
+        };
+
+        transaction
+            .execute("DELETE FROM recipe_steps WHERE recipe_id = ?1", [id])
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM recipe_tags WHERE recipe_id = ?1", [id])
+            .map_err(|error| error.to_string())?;
+
+        for (position, step) in input
+            .steps
+            .iter()
+            .filter(|step| !step.trim().is_empty())
+            .enumerate()
+        {
+            transaction
+                .execute(
+                    "INSERT INTO recipe_steps (recipe_id, position, text) VALUES (?1, ?2, ?3)",
+                    params![id, position as i64, step],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        for (position, tag) in input
+            .tags
+            .iter()
+            .map(|tag| tag.trim())
+            .filter(|tag| !tag.is_empty())
+            .enumerate()
+        {
+            transaction
+                .execute(
+                    "INSERT INTO recipe_tags (recipe_id, position, text) VALUES (?1, ?2, ?3)",
+                    params![id, position as i64, tag],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+
+        transaction.commit().map_err(|error| error.to_string())?;
+        Self::load(&connection, id)
+    }
+
+    fn load(connection: &Connection, id: i64) -> Result<Recipe, String> {
+        let (title, description, recipe_yield, prep_time_minutes, cook_time_minutes) = connection
+            .query_row(
+                "SELECT title, description, recipe_yield, prep_time_minutes, cook_time_minutes
+                 FROM recipes WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let steps = Self::load_texts(connection, "recipe_steps", id)?;
+        let tags = Self::load_texts(connection, "recipe_tags", id)?;
+        let ingredient_line_count = 0;
+
+        Ok(Recipe {
+            id,
+            title,
+            description,
+            recipe_yield,
+            prep_time_minutes,
+            cook_time_minutes,
+            steps,
+            tags,
+            ingredient_line_count,
+            is_complete: recipe_yield.is_some_and(|yield_count| yield_count > 0)
+                && ingredient_line_count > 0,
+        })
+    }
+
+    fn load_texts(connection: &Connection, table: &str, id: i64) -> Result<Vec<String>, String> {
+        let query = format!("SELECT text FROM {table} WHERE recipe_id = ?1 ORDER BY position");
+        let mut statement = connection
+            .prepare(&query)
+            .map_err(|error| error.to_string())?;
+        let texts = statement
+            .query_map([id], |row| row.get(0))
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        Ok(texts)
+    }
+
+    fn connection(&self) -> Result<Connection, String> {
+        let connection =
+            Connection::open(&self.database_path).map_err(|error| error.to_string())?;
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(|error| error.to_string())?;
+        Ok(connection)
+    }
+}
+
 #[tauri::command]
 fn load_settings(store: State<'_, SettingsStore>) -> Result<Settings, String> {
     store.load()
@@ -153,17 +412,36 @@ fn save_settings(
     Ok(settings)
 }
 
+#[tauri::command]
+fn list_recipes(store: State<'_, RecipeStore>) -> Result<Vec<Recipe>, String> {
+    store.list(None)
+}
+
+#[tauri::command]
+fn save_recipe(recipe: RecipeInput, store: State<'_, RecipeStore>) -> Result<Recipe, String> {
+    store.save(recipe)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
-            let store = SettingsStore::new(data_dir.join("settings.sqlite"));
-            store.initialize().map_err(std::io::Error::other)?;
-            app.manage(store);
+            let database_path = data_dir.join("settings.sqlite");
+            let settings_store = SettingsStore::new(&database_path);
+            settings_store.initialize().map_err(std::io::Error::other)?;
+            let recipe_store = RecipeStore::new(database_path);
+            recipe_store.initialize().map_err(std::io::Error::other)?;
+            app.manage(settings_store);
+            app.manage(recipe_store);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![load_settings, save_settings])
+        .invoke_handler(tauri::generate_handler![
+            load_settings,
+            save_settings,
+            list_recipes,
+            save_recipe
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Recettes");
 }
@@ -194,5 +472,111 @@ mod tests {
                 theme_preference: ThemePreference::Dark,
             }
         );
+    }
+
+    #[test]
+    fn recipes_persist_details_and_support_case_insensitive_title_search() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let store = RecipeStore::new(temporary_directory.path().join("recipes.sqlite"));
+        store.initialize().expect("initialize recipes");
+
+        let saved = store
+            .save(RecipeInput {
+                id: None,
+                title: "Soupe aux légumes".into(),
+                description: Some("Une soupe maison".into()),
+                recipe_yield: Some(4),
+                prep_time_minutes: Some(15),
+                cook_time_minutes: Some(30),
+                steps: vec!["Couper les légumes".into(), "Laisser mijoter".into()],
+                tags: vec!["hiver".into(), "facile".into()],
+            })
+            .expect("save recipe");
+
+        store
+            .save(RecipeInput {
+                id: None,
+                title: "Tarte aux pommes".into(),
+                description: None,
+                recipe_yield: None,
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+            })
+            .expect("save another recipe");
+
+        let reopened_store = RecipeStore::new(temporary_directory.path().join("recipes.sqlite"));
+        let recipes = reopened_store.list(Some("sOuPe")).expect("search recipes");
+
+        assert_eq!(recipes.len(), 1);
+        assert_eq!(recipes[0], saved);
+        assert_eq!(recipes[0].steps, ["Couper les légumes", "Laisser mijoter"]);
+        assert_eq!(recipes[0].tags, ["hiver", "facile"]);
+        assert!(!recipes[0].is_complete);
+
+        let all_recipes = reopened_store.list(None).expect("list recipes");
+        assert_eq!(all_recipes.len(), 2);
+    }
+
+    #[test]
+    fn recipe_edits_replace_details_and_reject_invalid_required_values() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let store = RecipeStore::new(temporary_directory.path().join("recipes.sqlite"));
+        store.initialize().expect("initialize recipes");
+        let saved = store
+            .save(RecipeInput {
+                id: None,
+                title: "Soupe".into(),
+                description: None,
+                recipe_yield: None,
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+            })
+            .expect("save recipe");
+
+        let updated = store
+            .save(RecipeInput {
+                id: Some(saved.id),
+                title: "Soupe aux légumes".into(),
+                description: Some("Description".into()),
+                recipe_yield: Some(2),
+                prep_time_minutes: Some(10),
+                cook_time_minutes: Some(20),
+                steps: vec!["Étape 1".into()],
+                tags: vec!["rapide".into()],
+            })
+            .expect("update recipe");
+
+        assert_eq!(updated.title, "Soupe aux légumes");
+        assert_eq!(updated.recipe_yield, Some(2));
+        assert_eq!(updated.steps, ["Étape 1"]);
+        assert_eq!(updated.tags, ["rapide"]);
+        assert!(store
+            .save(RecipeInput {
+                id: None,
+                title: "   ".into(),
+                description: None,
+                recipe_yield: None,
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+            })
+            .is_err());
+        assert!(store
+            .save(RecipeInput {
+                id: None,
+                title: "Invalid yield".into(),
+                description: None,
+                recipe_yield: Some(0),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+            })
+            .is_err());
     }
 }

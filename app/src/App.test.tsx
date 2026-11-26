@@ -17,6 +17,18 @@ type Settings = {
   themePreference: string
 }
 
+type Recipe = {
+  id: number
+  title: string
+  description: string | null
+  yield: number | null
+  prepTimeMinutes: number | null
+  cookTimeMinutes: number | null
+  steps: string[]
+  tags: string[]
+  ingredientLineCount: number
+}
+
 let databaseDirectory: string
 let database: DatabaseSync
 
@@ -30,7 +42,50 @@ function installTemporarySettingsDatabase() {
       theme_preference TEXT NOT NULL DEFAULT 'system'
     );
     INSERT INTO settings (id) VALUES (1);
+    CREATE TABLE recipes (
+      id INTEGER PRIMARY KEY,
+      title TEXT NOT NULL,
+      description TEXT,
+      recipe_yield INTEGER,
+      prep_time_minutes INTEGER,
+      cook_time_minutes INTEGER
+    );
+    CREATE TABLE recipe_steps (
+      recipe_id INTEGER NOT NULL,
+      position INTEGER NOT NULL,
+      text TEXT NOT NULL,
+      PRIMARY KEY (recipe_id, position)
+    );
+    CREATE TABLE recipe_tags (
+      recipe_id INTEGER NOT NULL,
+      position INTEGER NOT NULL,
+      text TEXT NOT NULL,
+      PRIMARY KEY (recipe_id, position)
+    );
   `)
+}
+
+function loadRecipe(id: number): Recipe {
+  const row = database.prepare(
+    `SELECT id, title, description, recipe_yield AS recipeYield,
+            prep_time_minutes AS prepTimeMinutes, cook_time_minutes AS cookTimeMinutes
+     FROM recipes WHERE id = ?`,
+  ).get(id) as Omit<Recipe, 'steps' | 'tags' | 'ingredientLineCount'> & { recipeYield: number | null }
+
+  const steps = database.prepare(
+    'SELECT text FROM recipe_steps WHERE recipe_id = ? ORDER BY position',
+  ).all(id) as { text: string }[]
+  const tags = database.prepare(
+    'SELECT text FROM recipe_tags WHERE recipe_id = ? ORDER BY position',
+  ).all(id) as { text: string }[]
+
+  return {
+    ...row,
+    yield: row.recipeYield,
+    steps: steps.map(({ text }) => text),
+    tags: tags.map(({ text }) => text),
+    ingredientLineCount: 0,
+  }
 }
 
 function installTauriSettingsBridge() {
@@ -47,6 +102,41 @@ function installTauriSettingsBridge() {
         'UPDATE settings SET language_preference = ?, theme_preference = ? WHERE id = 1',
       ).run(settings.languagePreference, settings.themePreference)
       return undefined
+    }
+
+    if (command === 'list_recipes') {
+      const recipes = database.prepare('SELECT id FROM recipes').all() as { id: number }[]
+      return recipes.map(({ id }) => loadRecipe(id))
+    }
+
+    if (command === 'save_recipe') {
+      const { recipe } = args as { recipe: Omit<Recipe, 'id' | 'ingredientLineCount'> & { id: number | null } }
+      let id = recipe.id
+      if (id === null) {
+        const result = database.prepare(
+          `INSERT INTO recipes (title, description, recipe_yield, prep_time_minutes, cook_time_minutes)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(recipe.title, recipe.description, recipe.yield, recipe.prepTimeMinutes, recipe.cookTimeMinutes)
+        id = Number(result.lastInsertRowid)
+      } else {
+        database.prepare(
+          `UPDATE recipes
+           SET title = ?, description = ?, recipe_yield = ?, prep_time_minutes = ?, cook_time_minutes = ?
+           WHERE id = ?`,
+        ).run(recipe.title, recipe.description, recipe.yield, recipe.prepTimeMinutes, recipe.cookTimeMinutes, id)
+        database.prepare('DELETE FROM recipe_steps WHERE recipe_id = ?').run(id)
+        database.prepare('DELETE FROM recipe_tags WHERE recipe_id = ?').run(id)
+      }
+
+      const insertStep = database.prepare(
+        'INSERT INTO recipe_steps (recipe_id, position, text) VALUES (?, ?, ?)',
+      )
+      recipe.steps.forEach((text, position) => insertStep.run(id, position, text))
+      const insertTag = database.prepare(
+        'INSERT INTO recipe_tags (recipe_id, position, text) VALUES (?, ?, ?)',
+      )
+      recipe.tags.forEach((text, position) => insertTag.run(id, position, text))
+      return loadRecipe(id)
     }
 
     throw new Error(`Unexpected Tauri command: ${command}`)
@@ -93,6 +183,97 @@ describe('first-run experience', () => {
     })
   })
 
+  describe('recipe library', () => {
+    it('saves a title-only Recipe as incomplete and keeps it after reopening the app', async () => {
+      const user = userEvent.setup()
+      const renderApp = () => render(<App />)
+      renderApp()
+
+      await user.click(await screen.findByRole('button', { name: 'Ajouter une recette' }))
+      await user.type(screen.getByRole('textbox', { name: 'Titre' }), 'Soupe aux légumes')
+      await user.click(screen.getByRole('button', { name: 'Enregistrer la recette' }))
+
+      expect(await screen.findByRole('heading', { name: 'Soupe aux légumes' })).toBeVisible()
+      expect(screen.getByText('Incomplète')).toBeVisible()
+      expect(invoke).toHaveBeenCalledWith(
+        'save_recipe',
+        expect.objectContaining({
+          recipe: expect.objectContaining({
+            title: 'Soupe aux légumes',
+            description: null,
+            yield: null,
+            steps: [],
+            tags: [],
+          }),
+        }),
+      )
+
+      cleanup()
+      renderApp()
+      expect(await screen.findByRole('heading', { name: 'Soupe aux légumes' })).toBeVisible()
+      expect(screen.getByText('Incomplète')).toBeVisible()
+    })
+
+    it('sorts the library alphabetically and searches titles without case sensitivity', async () => {
+      database.prepare(
+        'INSERT INTO recipes (title) VALUES (?), (?)',
+      ).run('Tarte aux pommes', 'Soupe aux légumes')
+
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recettes' })
+
+      const recipeTitles = screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)
+      expect(recipeTitles).toEqual(['Soupe aux légumes', 'Tarte aux pommes'])
+
+      await user.type(screen.getByRole('searchbox', { name: 'Rechercher des recettes' }), 'sOuPe')
+
+      expect(screen.getByRole('heading', { name: 'Soupe aux légumes' })).toBeVisible()
+      expect(screen.queryByRole('heading', { name: 'Tarte aux pommes' })).not.toBeInTheDocument()
+    })
+
+    it('saves and edits the optional Recipe details and ordered steps', async () => {
+      const user = userEvent.setup()
+      render(<App />)
+      await user.click(await screen.findByRole('button', { name: 'Ajouter une recette' }))
+
+      fireEvent.change(screen.getByRole('textbox', { name: 'Titre' }), { target: { value: 'Soupe' } })
+      fireEvent.change(screen.getByRole('textbox', { name: 'Description' }), { target: { value: 'Une recette maison' } })
+      fireEvent.change(screen.getByRole('spinbutton', { name: 'Rendement (parts)' }), { target: { value: '4' } })
+      fireEvent.change(screen.getByRole('spinbutton', { name: 'Préparation (minutes)' }), { target: { value: '15' } })
+      fireEvent.change(screen.getByRole('spinbutton', { name: 'Cuisson (minutes)' }), { target: { value: '30' } })
+      fireEvent.change(screen.getByRole('textbox', { name: 'Étapes de préparation (une par ligne)' }), { target: { value: 'Couper les légumes\nLaisser mijoter' } })
+      fireEvent.change(screen.getByRole('textbox', { name: 'Mots-clés (séparés par des virgules)' }), { target: { value: 'hiver, facile' } })
+      await user.click(screen.getByRole('button', { name: 'Enregistrer la recette' }))
+
+      expect(await screen.findByText('Une recette maison')).toBeVisible()
+      expect(screen.getByText('hiver')).toBeVisible()
+      expect(screen.getByText('facile')).toBeVisible()
+
+      await user.click(screen.getByRole('button', { name: 'Modifier la recette' }))
+      const titleInput = screen.getByRole('textbox', { name: 'Titre' })
+      fireEvent.change(titleInput, { target: { value: 'Soupe aux légumes' } })
+      await user.click(screen.getByRole('button', { name: 'Enregistrer la recette' }))
+
+      expect(await screen.findByRole('heading', { name: 'Soupe aux légumes' })).toBeVisible()
+      expect(screen.queryByRole('heading', { name: 'Soupe', level: 2 })).not.toBeInTheDocument()
+      expect(invoke).toHaveBeenLastCalledWith(
+        'save_recipe',
+        expect.objectContaining({
+          recipe: expect.objectContaining({
+            id: 1,
+            title: 'Soupe aux légumes',
+            yield: 4,
+            prepTimeMinutes: 15,
+            cookTimeMinutes: 30,
+            steps: ['Couper les légumes', 'Laisser mijoter'],
+            tags: ['hiver', 'facile'],
+          }),
+        }),
+      )
+    })
+  })
+
   it('opens the recipe and event entry points from first-run actions', async () => {
     const user = userEvent.setup()
     render(<App />)
@@ -101,7 +282,7 @@ describe('first-run experience', () => {
     await user.click(screen.getByRole('button', { name: 'Ajouter une recette' }))
     expect(await screen.findByRole('heading', { name: 'Ajouter une recette' })).toBeVisible()
 
-    await user.click(screen.getByRole('button', { name: 'Retour aux recettes' }))
+    await user.click(screen.getByRole('button', { name: 'Annuler' }))
     await user.click(screen.getByRole('button', { name: 'Planifier un événement' }))
 
     expect(await screen.findByRole('heading', { name: 'Planifier un événement' })).toBeVisible()
