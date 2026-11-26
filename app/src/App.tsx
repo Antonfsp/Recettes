@@ -911,7 +911,7 @@ function App() {
                   {
                     title: text.upcomingEvents,
                     items: events
-                      .filter((event) => event.dateRange && new Date(event.dateRange.start).getTime() >= Date.now())
+                      .filter((event) => event.dateRange && new Date(event.dateRange.end).getTime() >= Date.now())
                       .sort((left, right) => left.dateRange!.start.localeCompare(right.dateRange!.start)),
                   },
                   {
@@ -1020,21 +1020,86 @@ function App() {
                       />
                     </label>
                     {service.courses.map((course, courseIndex) => (
-                      <label key={courseIndex}>
-                        <span>{text.courseName}</span>
-                        <input
-                          value={course.name}
-                          onChange={(change) => setEventDraft({
-                            ...eventDraft,
-                            mealServices: eventDraft.mealServices.map((item, index) =>
-                              index === serviceIndex ? {
-                                ...item,
-                                courses: item.courses.map((entry, entryIndex) =>
-                                  entryIndex === courseIndex ? { ...entry, name: change.target.value } : entry),
-                              } : item),
-                          })}
-                        />
-                      </label>
+                      <fieldset key={courseIndex}>
+                        <legend>{text.courseName}</legend>
+                        <label>
+                          <span>{text.courseName}</span>
+                          <input
+                            value={course.name}
+                            onChange={(change) => setEventDraft({
+                              ...eventDraft,
+                              mealServices: eventDraft.mealServices.map((item, index) =>
+                                index === serviceIndex ? {
+                                  ...item,
+                                  courses: item.courses.map((entry, entryIndex) =>
+                                    entryIndex === courseIndex ? { ...entry, name: change.target.value } : entry),
+                                } : item),
+                            })}
+                          />
+                        </label>
+                        <label>
+                          <span>{text.courseGuestCount}</span>
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={course.guestCount}
+                            onChange={(change) => setEventDraft({
+                              ...eventDraft,
+                              mealServices: eventDraft.mealServices.map((item, index) =>
+                                index === serviceIndex ? {
+                                  ...item,
+                                  courses: item.courses.map((entry, entryIndex) =>
+                                    entryIndex === courseIndex ? { ...entry, guestCount: change.target.value } : entry),
+                                } : item),
+                            })}
+                          />
+                        </label>
+                        <div className="form-actions">
+                          <button
+                            type="button"
+                            className="button button-secondary"
+                            disabled={courseIndex === 0}
+                            onClick={() => setEventDraft({
+                              ...eventDraft,
+                              mealServices: eventDraft.mealServices.map((item, index) =>
+                                index === serviceIndex ? {
+                                  ...item,
+                                  courses: item.courses
+                                    .map((entry, index) => {
+                                      if (index === courseIndex - 1) return { ...entry, position: courseIndex }
+                                      if (index === courseIndex) return { ...entry, position: courseIndex - 1 }
+                                      return entry
+                                    })
+                                    .sort((left, right) => left.position - right.position),
+                                } : item),
+                            })}
+                          >
+                            {language === 'fr' ? 'Monter le cours' : 'Move Course up'}
+                          </button>
+                          <button
+                            type="button"
+                            className="button button-secondary"
+                            disabled={courseIndex === service.courses.length - 1}
+                            onClick={() => setEventDraft({
+                              ...eventDraft,
+                              mealServices: eventDraft.mealServices.map((item, index) =>
+                                index === serviceIndex ? {
+                                  ...item,
+                                  courses: item.courses
+                                    .map((entry, index) => {
+                                      if (index === courseIndex) return { ...entry, position: courseIndex + 1 }
+                                      if (index === courseIndex + 1) return { ...entry, position: courseIndex }
+                                      return entry
+                                    })
+                                    .sort((left, right) => left.position - right.position),
+                                } : item),
+                            })}
+                          >
+                            {language === 'fr' ? 'Descendre le cours' : 'Move Course down'}
+                          </button>
+                        </div>
+                      </fieldset>
                     ))}
                     <div className="form-actions">
                       <button
