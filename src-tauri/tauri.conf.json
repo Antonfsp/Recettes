@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.antonfsp.recettes",
   "build": {
-    "beforeDevCommand": "npm --prefix app run dev -- --host 127.0.0.1 --port 1420 --strictPort",
+    "beforeDevCommand": "npm --prefix ../app run dev -- --host 127.0.0.1 --port 1420 --strictPort",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm --prefix app run build",
+    "beforeBuildCommand": "npm --prefix ../app run build",
     "frontendDist": "../app/dist"
   },
   "app": {
@@ -25,8 +25,8 @@
   },
   "bundle": {
     "active": true,
-    "category": "FoodAndDrink",
-    "icon": [],
+    "category": "Lifestyle",
+    "icon": ["icons/icon.png"],
     "targets": ["deb"]
   }
 }
