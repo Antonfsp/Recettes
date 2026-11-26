@@ -128,7 +128,98 @@ function installTemporarySettingsDatabase() {
       guest_count INTEGER,
       position INTEGER NOT NULL
     );
+    CREATE TABLE event_recipe_entries (
+      id INTEGER PRIMARY KEY,
+      course_id INTEGER NOT NULL,
+      recipe_id INTEGER NOT NULL,
+      guest_count INTEGER,
+      position INTEGER NOT NULL
+    );
   `)
+}
+
+function scaleQuantityForDisplay(quantity: string, recipeYield: number, guestCount: number): string {
+  const [integer, fraction = ''] = quantity.split('.')
+  let numerator = BigInt(integer)
+  let denominator = 1n
+  for (const digit of fraction) {
+    numerator = numerator * 10n + BigInt(digit)
+    denominator *= 10n
+  }
+  numerator *= BigInt(guestCount)
+  denominator *= BigInt(recipeYield)
+  const rounded = (2n * numerator * 100n + denominator) / (2n * denominator)
+  const whole = rounded / 100n
+  const remainder = rounded % 100n
+  if (remainder === 0n) return whole.toString()
+  if (remainder % 10n === 0n) return `${whole}.${remainder / 10n}`
+  return `${whole}.${remainder.toString().padStart(2, '0')}`
+}
+
+function loadEventEntries(courseId: number, courseGuestCount: number) {
+  const entries = database.prepare(
+    `SELECT e.id, e.recipe_id AS recipeId, e.guest_count AS guestCount, e.position,
+            r.title AS recipeTitle, r.recipe_yield AS recipeYield
+     FROM event_recipe_entries e
+     JOIN recipes r ON r.id = e.recipe_id
+     WHERE e.course_id = ? ORDER BY e.position`,
+  ).all(courseId) as Array<{
+    id: number
+    recipeId: number
+    guestCount: number | null
+    position: number
+    recipeTitle: string
+    recipeYield: number | null
+  }>
+  return entries.map((entry) => {
+    const effectiveGuestCount = entry.guestCount ?? courseGuestCount
+    const recipeYield = entry.recipeYield
+    if (recipeYield === null || recipeYield <= 0) {
+      throw new Error('Linked Recipe is incomplete.')
+    }
+    const ingredientLines = database.prepare(
+      `SELECT l.position, i.id, i.name, l.quantity,
+              l.qualitative_amount AS qualitativeAmount,
+              l.unit_kind AS unitKind, l.unit_value AS unitValue
+       FROM recipe_ingredient_lines l
+       JOIN ingredients i ON i.id = l.ingredient_id
+       WHERE l.recipe_id = ? ORDER BY l.position`,
+    ).all(entry.recipeId) as Array<{
+      position: number
+      id: number
+      name: string
+      quantity: string | null
+      qualitativeAmount: string | null
+      unitKind: string | null
+      unitValue: string | null
+    }>
+    return {
+      id: entry.id,
+      recipeId: entry.recipeId,
+      recipeTitle: entry.recipeTitle,
+      guestCount: entry.guestCount,
+      effectiveGuestCount,
+      position: entry.position,
+      ingredientLines: ingredientLines.map((line) => ({
+        position: line.position,
+        ingredient: { id: line.id, name: line.name },
+        displayQuantity: line.quantity === null
+          ? null
+          : scaleQuantityForDisplay(line.quantity, recipeYield, effectiveGuestCount),
+        qualitativeAmount: line.qualitativeAmount,
+        unit: line.unitKind && line.unitValue
+          ? {
+              kind: line.unitKind === 'built_in_count'
+                ? 'builtInCount'
+                : line.unitKind === 'custom_count'
+                  ? 'customCount'
+                  : line.unitKind,
+              value: line.unitValue,
+            }
+          : null,
+      })),
+    }
+  })
 }
 
 function loadRecipe(id: number): Recipe {
@@ -199,6 +290,49 @@ function loadRecipe(id: number): Recipe {
   }
 }
 
+function loadEvent(id: number) {
+  const event = database.prepare(
+    'SELECT id, name, guest_count AS guestCount FROM events WHERE id = ?',
+  ).get(id) as { id: number; name: string; guestCount: number }
+  if (!event) throw new Error(`Missing Event ${id}`)
+  const mealServices = database.prepare(
+    `SELECT id, name, date_time AS dateTime, guest_count AS guestCount, position
+     FROM meal_services WHERE event_id = ? ORDER BY position`,
+  ).all(id) as Array<{
+    id: number
+    name: string
+    dateTime: string | null
+    guestCount: number | null
+    position: number
+  }>
+  const services = mealServices.map((service) => {
+    const effectiveGuestCount = service.guestCount ?? event.guestCount
+    return {
+      ...service,
+      effectiveGuestCount,
+      courses: database.prepare(
+        `SELECT id, name, guest_count AS guestCount, position
+         FROM courses WHERE meal_service_id = ? ORDER BY position`,
+      ).all(service.id).map((course: any) => {
+        const courseGuestCount = course.guestCount ?? effectiveGuestCount
+        return {
+          ...course,
+          effectiveGuestCount: courseGuestCount,
+          entries: loadEventEntries(course.id, courseGuestCount),
+        }
+      }),
+    }
+  })
+  const dated = services.map((service) => service.dateTime).filter(Boolean) as string[]
+  return {
+    id: event.id,
+    name: event.name,
+    guestCount: event.guestCount,
+    dateRange: dated.length ? { start: dated.sort()[0], end: dated.sort().at(-1)! } : null,
+    mealServices: services,
+  }
+}
+
 function installTauriSettingsBridge() {
   vi.mocked(invoke).mockImplementation((async (command: string, args?: unknown) => {
     if (command === 'load_settings') {
@@ -239,6 +373,17 @@ function installTauriSettingsBridge() {
 
     if (command === 'save_recipe') {
       const { recipe } = args as { recipe: RecipeInput }
+      const willBeComplete = recipe.yield !== null
+        && recipe.yield > 0
+        && recipe.ingredientLines.length > 0
+      if (!willBeComplete && recipe.id !== null) {
+        const reference = database.prepare(
+          'SELECT 1 FROM event_recipe_entries WHERE recipe_id = ? LIMIT 1',
+        ).get(recipe.id)
+        if (reference) {
+          throw new Error('A Recipe used by an Event must keep a yield and at least one ingredient line.')
+        }
+      }
       let id = recipe.id
       if (id === null) {
         const result = database.prepare(
@@ -287,40 +432,8 @@ function installTauriSettingsBridge() {
     }
 
     if (command === 'list_events') {
-      const eventRows = database.prepare(
-        'SELECT id, name, guest_count AS guestCount FROM events',
-      ).all() as Array<{ id: number; name: string; guestCount: number }>
-      return eventRows.map((event) => {
-        const mealRows = database.prepare(
-          `SELECT id, name, date_time AS dateTime, guest_count AS guestCount, position
-           FROM meal_services WHERE event_id = ? ORDER BY position`,
-        ).all(event.id) as Array<{
-          id: number
-          name: string
-          dateTime: string | null
-          guestCount: number | null
-          position: number
-        }>
-        const mealServices = mealRows.map((service) => ({
-          ...service,
-          effectiveGuestCount: service.guestCount ?? event.guestCount,
-          courses: database.prepare(
-            `SELECT id, name, guest_count AS guestCount, position
-             FROM courses WHERE meal_service_id = ? ORDER BY position`,
-          ).all(service.id).map((course: any) => ({
-            ...course,
-            effectiveGuestCount: course.guestCount ?? service.guestCount ?? event.guestCount,
-          })),
-        }))
-        const dated = mealServices.map((service) => service.dateTime).filter(Boolean) as string[]
-        return {
-          id: event.id,
-          name: event.name,
-          guestCount: event.guestCount,
-          dateRange: dated.length ? { start: dated.sort()[0], end: dated.sort().at(-1)! } : null,
-          mealServices,
-        }
-      })
+      const eventRows = database.prepare('SELECT id FROM events').all() as Array<{ id: number }>
+      return eventRows.map(({ id }) => loadEvent(id))
     }
 
     if (command === 'save_event') {
@@ -335,6 +448,15 @@ function installTauriSettingsBridge() {
           'UPDATE events SET name = ?, guest_count = ? WHERE id = ?',
         ).run(event.name.trim(), event.guestCount, eventId)
         database.prepare(
+          `DELETE FROM event_recipe_entries WHERE course_id IN (
+             SELECT c.id FROM courses c
+             JOIN meal_services s ON s.id = c.meal_service_id WHERE s.event_id = ?
+           )`,
+        ).run(eventId)
+        database.prepare(
+          'DELETE FROM courses WHERE meal_service_id IN (SELECT id FROM meal_services WHERE event_id = ?)',
+        ).run(eventId)
+        database.prepare(
           'DELETE FROM meal_services WHERE event_id = ?',
         ).run(eventId)
       }
@@ -345,39 +467,26 @@ function installTauriSettingsBridge() {
            VALUES (?, ?, ?, ?, ?)`,
         ).run(eventId, service.name.trim(), service.dateTime, service.guestCount, service.position).lastInsertRowid)
         for (const course of service.courses) {
-          database.prepare(
+          const courseId = Number(database.prepare(
             `INSERT INTO courses
              (meal_service_id, name, guest_count, position)
              VALUES (?, ?, ?, ?)`,
-          ).run(serviceId, course.name.trim(), course.guestCount, course.position)
+          ).run(serviceId, course.name.trim(), course.guestCount, course.position).lastInsertRowid)
+          for (const entry of course.entries) {
+            database.prepare(
+              `INSERT INTO event_recipe_entries
+               (course_id, recipe_id, guest_count, position)
+               VALUES (?, ?, ?, ?)`,
+            ).run(courseId, entry.recipeId, entry.guestCount, entry.position)
+          }
         }
       }
-      const savedEvent = database.prepare(
-        'SELECT id, name, guest_count AS guestCount FROM events WHERE id = ?',
-      ).get(eventId) as { id: number; name: string; guestCount: number }
-      return {
-        ...savedEvent,
-        dateRange: null,
-        mealServices: event.mealServices.map((service: any, serviceIndex: number) => ({
-          id: serviceIndex + 1,
-          name: service.name,
-          dateTime: service.dateTime || null,
-          guestCount: service.guestCount,
-          effectiveGuestCount: service.guestCount ?? savedEvent.guestCount,
-          position: service.position,
-          courses: service.courses.map((course: any, courseIndex: number) => ({
-            id: courseIndex + 1,
-            name: course.name,
-            guestCount: course.guestCount,
-            effectiveGuestCount: course.guestCount ?? service.guestCount ?? savedEvent.guestCount,
-            position: course.position,
-          })),
-        })),
-      }
+      return loadEvent(eventId)
     }
 
     if (command === 'delete_event') {
       const { id } = args as { id: number }
+      database.prepare('DELETE FROM event_recipe_entries WHERE course_id IN (SELECT c.id FROM courses c JOIN meal_services s ON s.id = c.meal_service_id WHERE s.event_id = ?)').run(id)
       database.prepare('DELETE FROM courses WHERE meal_service_id IN (SELECT id FROM meal_services WHERE event_id = ?)').run(id)
       database.prepare('DELETE FROM meal_services WHERE event_id = ?').run(id)
       database.prepare('DELETE FROM events WHERE id = ?').run(id)
@@ -647,6 +756,207 @@ describe('first-run experience', () => {
     expect(await screen.findByRole('heading', { name: 'Dîner d’été' })).toBeVisible()
     expect(screen.getByText('Dîner')).toBeVisible()
     expect(screen.getByText('Plat')).toBeVisible()
+  })
+
+  it('adds, repeats and reorders complete Recipes in a Course', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+      INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Bread', 2), (2, 'Soup', 2), (3, 'Unfinished', NULL);
+      INSERT INTO recipe_ingredient_lines
+        (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+        VALUES (1, 0, 1, '3', 'mass', 'g'), (2, 0, 1, '3', 'mass', 'g');
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+    await user.click(screen.getByRole('button', { name: 'Plan an event' }))
+    await user.type(screen.getByRole('textbox', { name: 'Event name' }), 'Wedding')
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Default guests' }), { target: { value: '4' } })
+    await user.click(screen.getByRole('button', { name: 'Add Meal service' }))
+    await user.type(screen.getByRole('textbox', { name: 'Meal-service name' }), 'Dinner')
+    await user.click(screen.getByRole('button', { name: 'Add Course' }))
+    await user.type(screen.getByRole('textbox', { name: 'Course name' }), 'Main')
+
+    const course = screen.getByRole('group', { name: 'Course name' })
+    expect(within(course).queryByRole('option', { name: 'Unfinished' })).not.toBeInTheDocument()
+    const recipeSelect = within(course).getByRole('combobox', { name: 'Recipe' })
+    await user.selectOptions(recipeSelect, '1')
+    await user.click(within(course).getByRole('button', { name: 'Add recipe to Course' }))
+    await user.selectOptions(recipeSelect, '2')
+    await user.click(within(course).getByRole('button', { name: 'Add recipe to Course' }))
+
+    const entries = within(course).getByRole('list', { name: 'Recipe entries' })
+    expect(within(entries).getAllByRole('listitem')).toHaveLength(2)
+    await user.click(within(within(entries).getAllByRole('listitem')[1]).getByRole('button', { name: 'Move up' }))
+    const moved = within(entries).getAllByRole('listitem')
+    expect(moved[0]).toHaveTextContent('Soup')
+    expect(within(entries).getAllByRole('button', { name: 'Move down' })[0]).toBeEnabled()
+
+    await user.click(screen.getByRole('button', { name: 'Save Event' }))
+
+    expect(await screen.findByRole('heading', { name: 'Wedding' })).toBeVisible()
+    const persistedEntries = screen.getByRole('list', { name: 'Recipe entries' })
+    expect(persistedEntries.children).toHaveLength(2)
+    expect(persistedEntries.children[0]).toHaveTextContent('Soup')
+    expect(persistedEntries.children[1]).toHaveTextContent('Bread')
+    const scaledLists = screen.getAllByRole('list', { name: 'Scaled ingredients' })
+    expect(scaledLists).toHaveLength(2)
+    expect(scaledLists[0]).toHaveTextContent('6 g')
+    expect(scaledLists[1]).toHaveTextContent('6 g')
+  })
+
+  it('resolves guest counts from entry, Course, Meal service and Event with localized scaling', async () => {
+    database.exec(`
+      INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+      INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Units', 4), (2, 'Fraction', 4);
+      INSERT INTO recipe_ingredient_lines
+        (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+        VALUES (1, 0, 1, '4', 'mass', 'g'), (2, 0, 1, '1.005', 'mass', 'g');
+      INSERT INTO events (id, name, guest_count) VALUES (1, 'Banquet', 12);
+      INSERT INTO meal_services (id, event_id, name, guest_count, position) VALUES
+        (1, 1, 'Inherited', NULL, 0),
+        (2, 1, 'Service override', 8, 1),
+        (3, 1, 'Course override', 8, 2),
+        (4, 1, 'Entry override', 8, 3);
+      INSERT INTO courses (id, meal_service_id, name, guest_count, position) VALUES
+        (1, 1, 'Course', NULL, 0),
+        (2, 2, 'Course', NULL, 0),
+        (3, 3, 'Course', 4, 0),
+        (4, 4, 'Course', 4, 0);
+      INSERT INTO event_recipe_entries (id, course_id, recipe_id, guest_count, position) VALUES
+        (1, 1, 1, NULL, 0),
+        (2, 2, 1, NULL, 0),
+        (3, 3, 1, NULL, 0),
+        (4, 4, 1, 2, 0),
+        (5, 4, 2, NULL, 1);
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recettes' })
+    await user.click(screen.getByRole('button', { name: 'Événements' }))
+
+    expect(await screen.findByRole('heading', { name: 'Banquet' })).toBeVisible()
+    const scaledLists = screen.getAllByRole('list', { name: 'Ingrédients ajustés' })
+    expect(scaledLists.map((list) => list.textContent)).toEqual([
+      'Flour12 g',
+      'Flour8 g',
+      'Flour4 g',
+      'Flour2 g',
+      'Flour1,01 g',
+    ])
+  })
+
+  it('requires a positive whole-number guest count for a Recipe entry', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+      INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Bread', 2);
+      INSERT INTO recipe_ingredient_lines
+        (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+        VALUES (1, 0, 1, '2', 'mass', 'g');
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+    await user.click(screen.getByRole('button', { name: 'Plan an event' }))
+    await user.type(screen.getByRole('textbox', { name: 'Event name' }), 'Lunch')
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Default guests' }), { target: { value: '4' } })
+    await user.click(screen.getByRole('button', { name: 'Add Meal service' }))
+    await user.type(screen.getByRole('textbox', { name: 'Meal-service name' }), 'Noon')
+    await user.click(screen.getByRole('button', { name: 'Add Course' }))
+    await user.type(screen.getByRole('textbox', { name: 'Course name' }), 'Main')
+
+    const course = screen.getByRole('group', { name: 'Course name' })
+    await user.selectOptions(within(course).getByRole('combobox', { name: 'Recipe' }), '1')
+    await user.click(within(course).getByRole('button', { name: 'Add recipe to Course' }))
+    fireEvent.change(within(course).getByRole('spinbutton', { name: 'Recipe-entry guest count' }), {
+      target: { value: '0' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Save Event' }))
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a positive whole-number guest count.')
+    expect(screen.queryByRole('heading', { name: 'Lunch' })).not.toBeInTheDocument()
+
+    fireEvent.change(within(course).getByRole('spinbutton', { name: 'Recipe-entry guest count' }), {
+      target: { value: '3' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Save Event' }))
+
+    expect(await screen.findByRole('heading', { name: 'Lunch' })).toBeVisible()
+    expect(screen.getByRole('list', { name: 'Scaled ingredients' })).toHaveTextContent('3 g')
+  })
+
+  it('updates past-dated Events from Recipe edits and blocks invalidating referenced Recipes', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+      INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Bread', 2);
+      INSERT INTO recipe_ingredient_lines
+        (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+        VALUES (1, 0, 1, '4', 'mass', 'g');
+      INSERT INTO events (id, name, guest_count) VALUES (1, 'Old dinner', 2);
+      INSERT INTO meal_services (id, event_id, name, date_time, guest_count, position)
+        VALUES (1, 1, 'Dinner', '2020-06-20T19:00:00', NULL, 0);
+      INSERT INTO courses (id, meal_service_id, name, guest_count, position)
+        VALUES (1, 1, 'Main', NULL, 0);
+      INSERT INTO event_recipe_entries (id, course_id, recipe_id, guest_count, position)
+        VALUES (1, 1, 1, NULL, 0);
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+    expect(await screen.findByRole('heading', { name: 'Old dinner' })).toBeVisible()
+    expect(screen.getByRole('list', { name: 'Scaled ingredients' })).toHaveTextContent('4 g')
+
+    await user.click(screen.getByRole('button', { name: 'Recipes' }))
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Edit recipe' }))
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), {
+      target: { value: '4' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Save recipe' }))
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+    expect(await screen.findByRole('heading', { name: 'Old dinner' })).toBeVisible()
+    expect(screen.getByRole('list', { name: 'Scaled ingredients' })).toHaveTextContent('2 g')
+
+    await user.click(screen.getByRole('button', { name: 'Recipes' }))
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Edit recipe' }))
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), {
+      target: { value: '' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Save recipe' }))
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'A Recipe used by an Event must keep a yield and at least one ingredient line.',
+    )
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+    expect(screen.getByText('4 servings')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+    await user.click(screen.getByRole('button', { name: 'Rename Flour' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Ingredient name' }), {
+      target: { value: 'Bread flour' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Save ingredient' }))
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+
+    expect(await screen.findByRole('heading', { name: 'Old dinner' })).toBeVisible()
+    expect(screen.getByRole('list', { name: 'Scaled ingredients' })).toHaveTextContent(
+      'Bread flour2 g',
+    )
   })
 
   it('opens the recipe and event entry points from first-run actions', async () => {
