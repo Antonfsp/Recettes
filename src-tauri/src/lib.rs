@@ -146,6 +146,7 @@ pub struct RecipeInput {
     pub cook_time_minutes: Option<i64>,
     pub steps: Vec<String>,
     pub tags: Vec<String>,
+    pub ingredient_lines: Vec<RecipeIngredientLineInput>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -160,8 +161,106 @@ pub struct Recipe {
     pub cook_time_minutes: Option<i64>,
     pub steps: Vec<String>,
     pub tags: Vec<String>,
+    pub ingredient_lines: Vec<RecipeIngredientLine>,
     pub ingredient_line_count: usize,
     pub is_complete: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ingredient {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IngredientUnitKind {
+    Mass,
+    Volume,
+    BuiltInCount,
+    CustomCount,
+}
+
+impl IngredientUnitKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mass => "mass",
+            Self::Volume => "volume",
+            Self::BuiltInCount => "built_in_count",
+            Self::CustomCount => "custom_count",
+        }
+    }
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        match value {
+            "mass" => Ok(Self::Mass),
+            "volume" => Ok(Self::Volume),
+            "built_in_count" => Ok(Self::BuiltInCount),
+            "custom_count" => Ok(Self::CustomCount),
+            _ => Err("Unsupported stored ingredient unit.".into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngredientUnit {
+    pub kind: IngredientUnitKind,
+    pub value: String,
+}
+
+impl IngredientUnit {
+    pub fn identity_key(&self) -> String {
+        match self.kind {
+            IngredientUnitKind::Mass => format!("mass:{}", self.value),
+            IngredientUnitKind::Volume => format!("volume:{}", self.value),
+            IngredientUnitKind::BuiltInCount => format!("count:builtin:{}", self.value),
+            IngredientUnitKind::CustomCount => {
+                format!("count:custom:{}", normalize_label(&self.value))
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<String, String> {
+        let valid = match self.kind {
+            IngredientUnitKind::Mass => matches!(self.value.as_str(), "g" | "kg"),
+            IngredientUnitKind::Volume => matches!(self.value.as_str(), "ml" | "l"),
+            IngredientUnitKind::BuiltInCount => matches!(
+                self.value.as_str(),
+                "piece" | "clove" | "can" | "bunch" | "slice" | "leaf" | "sprig"
+            ),
+            IngredientUnitKind::CustomCount => !normalize_label(&self.value).is_empty(),
+        };
+        if !valid {
+            return Err("Unsupported ingredient unit.".into());
+        }
+
+        Ok(if self.kind == IngredientUnitKind::CustomCount {
+            self.value.trim().to_owned()
+        } else {
+            self.value.clone()
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipeIngredientLineInput {
+    pub ingredient_id: i64,
+    pub quantity: Option<String>,
+    pub qualitative_amount: Option<String>,
+    pub unit: Option<IngredientUnit>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipeIngredientLine {
+    pub position: usize,
+    pub ingredient: Ingredient,
+    pub quantity: Option<String>,
+    pub qualitative_amount: Option<String>,
+    pub unit: Option<IngredientUnit>,
 }
 
 pub struct RecipeStore {
@@ -203,9 +302,85 @@ impl RecipeStore {
                     text TEXT NOT NULL,
                     PRIMARY KEY (recipe_id, position)
                 );
+                CREATE TABLE IF NOT EXISTS ingredients (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL CHECK (length(trim(name)) > 0)
+                );
+                CREATE TABLE IF NOT EXISTS recipe_ingredient_lines (
+                    id INTEGER PRIMARY KEY,
+                    recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+                    quantity TEXT,
+                    qualitative_amount TEXT,
+                    unit_kind TEXT,
+                    unit_value TEXT,
+                    CHECK (
+                        (quantity IS NOT NULL AND qualitative_amount IS NULL
+                            AND unit_kind IS NOT NULL AND unit_value IS NOT NULL)
+                        OR
+                        (quantity IS NULL AND qualitative_amount IS NOT NULL
+                            AND unit_kind IS NULL AND unit_value IS NULL)
+                    ),
+                    UNIQUE (recipe_id, position)
+                );
                 ",
             )
             .map_err(|error| error.to_string())
+    }
+
+    pub fn list_ingredients(&self) -> Result<Vec<Ingredient>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT id, name FROM ingredients ORDER BY name COLLATE NOCASE, name")
+            .map_err(|error| error.to_string())?;
+        let ingredients = statement
+            .query_map([], |row| {
+                Ok(Ingredient {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                })
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        Ok(ingredients)
+    }
+
+    pub fn create_ingredient(&self, name: &str) -> Result<Ingredient, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Ingredient name is required.".into());
+        }
+        let connection = self.connection()?;
+        connection
+            .execute("INSERT INTO ingredients (name) VALUES (?1)", [name])
+            .map_err(|error| error.to_string())?;
+        Ok(Ingredient {
+            id: connection.last_insert_rowid(),
+            name: name.to_owned(),
+        })
+    }
+
+    pub fn rename_ingredient(&self, id: i64, name: &str) -> Result<Ingredient, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Ingredient name is required.".into());
+        }
+        let connection = self.connection()?;
+        let updated = connection
+            .execute(
+                "UPDATE ingredients SET name = ?1 WHERE id = ?2",
+                params![name, id],
+            )
+            .map_err(|error| error.to_string())?;
+        if updated == 0 {
+            return Err("Ingredient not found.".into());
+        }
+        Ok(Ingredient {
+            id,
+            name: name.to_owned(),
+        })
     }
 
     pub fn list(&self, query: Option<&str>) -> Result<Vec<Recipe>, String> {
@@ -225,11 +400,53 @@ impl RecipeStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         if let Some(query) = query.map(str::trim).filter(|query| !query.is_empty()) {
-            let query = query.to_lowercase();
-            recipes.retain(|recipe| recipe.title.to_lowercase().contains(&query));
+            let terms = query
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>();
+            let mut ranked = recipes
+                .into_iter()
+                .filter_map(|recipe| Self::search_rank(&recipe, &terms).map(|rank| (rank, recipe)))
+                .collect::<Vec<_>>();
+            ranked.sort_by(|(left_rank, left), (right_rank, right)| {
+                left_rank
+                    .cmp(right_rank)
+                    .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+                    .then_with(|| left.title.cmp(&right.title))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            recipes = ranked.into_iter().map(|(_, recipe)| recipe).collect();
+        } else {
+            recipes.sort_by(|left, right| {
+                left.title
+                    .to_lowercase()
+                    .cmp(&right.title.to_lowercase())
+                    .then_with(|| left.title.cmp(&right.title))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
         }
 
         Ok(recipes)
+    }
+
+    fn search_rank(recipe: &Recipe, terms: &[String]) -> Option<u8> {
+        let matches = |value: &str| {
+            let value = value.to_lowercase();
+            terms.iter().any(|term| value.contains(term))
+        };
+        if matches(&recipe.title) {
+            Some(0)
+        } else if recipe
+            .ingredient_lines
+            .iter()
+            .any(|line| matches(&line.ingredient.name))
+        {
+            Some(1)
+        } else if recipe.tags.iter().any(|tag| matches(tag)) {
+            Some(2)
+        } else {
+            None
+        }
     }
 
     pub fn save(&self, input: RecipeInput) -> Result<Recipe, String> {
@@ -250,6 +467,11 @@ impl RecipeStore {
         {
             return Err("Recipe times cannot be negative.".into());
         }
+        let ingredient_lines = input
+            .ingredient_lines
+            .iter()
+            .map(validate_ingredient_line)
+            .collect::<Result<Vec<_>, _>>()?;
 
         let mut connection = self.connection()?;
         let transaction = connection
@@ -301,6 +523,12 @@ impl RecipeStore {
         transaction
             .execute("DELETE FROM recipe_tags WHERE recipe_id = ?1", [id])
             .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "DELETE FROM recipe_ingredient_lines WHERE recipe_id = ?1",
+                [id],
+            )
+            .map_err(|error| error.to_string())?;
 
         for (position, step) in input
             .steps
@@ -329,6 +557,30 @@ impl RecipeStore {
                 )
                 .map_err(|error| error.to_string())?;
         }
+        for (position, (line, validated)) in input
+            .ingredient_lines
+            .iter()
+            .zip(ingredient_lines)
+            .enumerate()
+        {
+            transaction
+                .execute(
+                    "INSERT INTO recipe_ingredient_lines
+                     (recipe_id, position, ingredient_id, quantity, qualitative_amount,
+                      unit_kind, unit_value)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        id,
+                        position as i64,
+                        line.ingredient_id,
+                        validated.quantity,
+                        validated.qualitative_amount,
+                        validated.unit_kind,
+                        validated.unit_value
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+        }
 
         transaction.commit().map_err(|error| error.to_string())?;
         Self::load(&connection, id)
@@ -353,7 +605,8 @@ impl RecipeStore {
             .map_err(|error| error.to_string())?;
         let steps = Self::load_texts(connection, "recipe_steps", id)?;
         let tags = Self::load_texts(connection, "recipe_tags", id)?;
-        let ingredient_line_count = 0;
+        let ingredient_lines = Self::load_ingredient_lines(connection, id)?;
+        let ingredient_line_count = ingredient_lines.len();
 
         Ok(Recipe {
             id,
@@ -364,10 +617,66 @@ impl RecipeStore {
             cook_time_minutes,
             steps,
             tags,
+            ingredient_lines,
             ingredient_line_count,
             is_complete: recipe_yield.is_some_and(|yield_count| yield_count > 0)
                 && ingredient_line_count > 0,
         })
+    }
+
+    fn load_ingredient_lines(
+        connection: &Connection,
+        recipe_id: i64,
+    ) -> Result<Vec<RecipeIngredientLine>, String> {
+        let mut statement = connection
+            .prepare(
+                "SELECT l.position, i.id, i.name, l.quantity, l.qualitative_amount,
+                        l.unit_kind, l.unit_value
+                 FROM recipe_ingredient_lines l
+                 JOIN ingredients i ON i.id = l.ingredient_id
+                 WHERE l.recipe_id = ?1 ORDER BY l.position",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([recipe_id], |row| {
+                Ok((
+                    row.get::<_, usize>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+
+        rows.into_iter()
+            .map(
+                |(position, ingredient_id, name, quantity, qualitative_amount, kind, value)| {
+                    let unit = match (kind, value) {
+                        (Some(kind), Some(value)) => Some(IngredientUnit {
+                            kind: IngredientUnitKind::from_str(&kind)?,
+                            value,
+                        }),
+                        (None, None) => None,
+                        _ => return Err("Invalid stored ingredient unit.".into()),
+                    };
+                    Ok(RecipeIngredientLine {
+                        position,
+                        ingredient: Ingredient {
+                            id: ingredient_id,
+                            name,
+                        },
+                        quantity,
+                        qualitative_amount,
+                        unit,
+                    })
+                },
+            )
+            .collect()
     }
 
     fn load_texts(connection: &Connection, table: &str, id: i64) -> Result<Vec<String>, String> {
@@ -393,6 +702,77 @@ impl RecipeStore {
     }
 }
 
+struct ValidatedIngredientLine {
+    quantity: Option<String>,
+    qualitative_amount: Option<String>,
+    unit_kind: Option<String>,
+    unit_value: Option<String>,
+}
+
+fn validate_ingredient_line(
+    line: &RecipeIngredientLineInput,
+) -> Result<ValidatedIngredientLine, String> {
+    match (
+        line.quantity.as_deref(),
+        line.qualitative_amount.as_deref(),
+        line.unit.as_ref(),
+    ) {
+        (Some(quantity), None, Some(unit)) => {
+            let quantity = normalize_decimal(quantity)?;
+            let unit_value = unit.validate()?;
+            Ok(ValidatedIngredientLine {
+                quantity: Some(quantity),
+                qualitative_amount: None,
+                unit_kind: Some(unit.kind.as_str().to_owned()),
+                unit_value: Some(unit_value),
+            })
+        }
+        (None, Some(amount), None) if !amount.trim().is_empty() => Ok(ValidatedIngredientLine {
+            quantity: None,
+            qualitative_amount: Some(amount.trim().to_owned()),
+            unit_kind: None,
+            unit_value: None,
+        }),
+        _ => Err(
+            "Ingredient lines require either a numeric amount with a unit or a qualitative amount."
+                .into(),
+        ),
+    }
+}
+
+fn normalize_decimal(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || (value.contains(',') && value.contains('.')) {
+        return Err("Ingredient quantity must be a decimal number.".into());
+    }
+    let value = value.replace(',', ".");
+    let mut parts = value.split('.');
+    let integer = parts.next().unwrap_or_default();
+    let fraction = parts.next();
+    if parts.next().is_some()
+        || (integer.is_empty() && fraction.is_none())
+        || !integer.chars().all(|character| character.is_ascii_digit())
+        || fraction.is_some_and(|fraction| {
+            fraction.is_empty() || !fraction.chars().all(|c| c.is_ascii_digit())
+        })
+    {
+        return Err("Ingredient quantity must be a decimal number.".into());
+    }
+    let integer = if integer.is_empty() { "0" } else { integer };
+    Ok(match fraction {
+        Some(fraction) => format!("{integer}.{fraction}"),
+        None => integer.to_owned(),
+    })
+}
+
+fn normalize_label(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 #[tauri::command]
 fn load_settings(store: State<'_, SettingsStore>) -> Result<Settings, String> {
     store.load()
@@ -413,13 +793,35 @@ fn save_settings(
 }
 
 #[tauri::command]
-fn list_recipes(store: State<'_, RecipeStore>) -> Result<Vec<Recipe>, String> {
-    store.list(None)
+fn list_recipes(
+    query: Option<String>,
+    store: State<'_, RecipeStore>,
+) -> Result<Vec<Recipe>, String> {
+    store.list(query.as_deref())
 }
 
 #[tauri::command]
 fn save_recipe(recipe: RecipeInput, store: State<'_, RecipeStore>) -> Result<Recipe, String> {
     store.save(recipe)
+}
+
+#[tauri::command]
+fn list_ingredients(store: State<'_, RecipeStore>) -> Result<Vec<Ingredient>, String> {
+    store.list_ingredients()
+}
+
+#[tauri::command]
+fn create_ingredient(name: String, store: State<'_, RecipeStore>) -> Result<Ingredient, String> {
+    store.create_ingredient(&name)
+}
+
+#[tauri::command]
+fn rename_ingredient(
+    id: i64,
+    name: String,
+    store: State<'_, RecipeStore>,
+) -> Result<Ingredient, String> {
+    store.rename_ingredient(id, &name)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -440,7 +842,10 @@ pub fn run() {
             load_settings,
             save_settings,
             list_recipes,
-            save_recipe
+            save_recipe,
+            list_ingredients,
+            create_ingredient,
+            rename_ingredient
         ])
         .run(tauri::generate_context!())
         .expect("error while running Recettes");
@@ -490,6 +895,7 @@ mod tests {
                 cook_time_minutes: Some(30),
                 steps: vec!["Couper les légumes".into(), "Laisser mijoter".into()],
                 tags: vec!["hiver".into(), "facile".into()],
+                ingredient_lines: vec![],
             })
             .expect("save recipe");
 
@@ -503,6 +909,7 @@ mod tests {
                 cook_time_minutes: None,
                 steps: vec![],
                 tags: vec![],
+                ingredient_lines: vec![],
             })
             .expect("save another recipe");
 
@@ -534,8 +941,10 @@ mod tests {
                 cook_time_minutes: None,
                 steps: vec![],
                 tags: vec![],
+                ingredient_lines: vec![],
             })
             .expect("save recipe");
+        assert!(!saved.is_complete);
 
         let updated = store
             .save(RecipeInput {
@@ -547,6 +956,7 @@ mod tests {
                 cook_time_minutes: Some(20),
                 steps: vec!["Étape 1".into()],
                 tags: vec!["rapide".into()],
+                ingredient_lines: vec![],
             })
             .expect("update recipe");
 
@@ -554,6 +964,7 @@ mod tests {
         assert_eq!(updated.recipe_yield, Some(2));
         assert_eq!(updated.steps, ["Étape 1"]);
         assert_eq!(updated.tags, ["rapide"]);
+        assert!(!updated.is_complete);
         assert!(store
             .save(RecipeInput {
                 id: None,
@@ -564,6 +975,7 @@ mod tests {
                 cook_time_minutes: None,
                 steps: vec![],
                 tags: vec![],
+                ingredient_lines: vec![],
             })
             .is_err());
         assert!(store
@@ -576,7 +988,201 @@ mod tests {
                 cook_time_minutes: None,
                 steps: vec![],
                 tags: vec![],
+                ingredient_lines: vec![],
             })
             .is_err());
+    }
+
+    #[test]
+    fn shared_ingredients_rename_across_ordered_recipe_lines_and_complete_recipes() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let store = RecipeStore::new(temporary_directory.path().join("recipes.sqlite"));
+        store.initialize().expect("initialize recipes");
+        let flour = store
+            .create_ingredient("Flour")
+            .expect("create shared ingredient");
+        let salt = store
+            .create_ingredient("Salt")
+            .expect("create second ingredient");
+        let yeast = store
+            .create_ingredient("Yeast")
+            .expect("create third ingredient");
+
+        let recipe = store
+            .save(RecipeInput {
+                id: None,
+                title: "Bread".into(),
+                description: None,
+                recipe_yield: Some(2),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![
+                    RecipeIngredientLineInput {
+                        ingredient_id: flour.id,
+                        quantity: Some("1,25".into()),
+                        qualitative_amount: None,
+                        unit: Some(IngredientUnit {
+                            kind: IngredientUnitKind::Mass,
+                            value: "kg".into(),
+                        }),
+                    },
+                    RecipeIngredientLineInput {
+                        ingredient_id: salt.id,
+                        quantity: None,
+                        qualitative_amount: Some("to taste".into()),
+                        unit: None,
+                    },
+                    RecipeIngredientLineInput {
+                        ingredient_id: yeast.id,
+                        quantity: Some("2".into()),
+                        qualitative_amount: None,
+                        unit: Some(IngredientUnit {
+                            kind: IngredientUnitKind::CustomCount,
+                            value: " Soup   Spoon ".into(),
+                        }),
+                    },
+                ],
+            })
+            .expect("save recipe with ingredient lines");
+
+        assert!(recipe.is_complete);
+        assert_eq!(recipe.ingredient_line_count, 3);
+        assert_eq!(
+            recipe
+                .ingredient_lines
+                .iter()
+                .map(|line| line.ingredient.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Flour", "Salt", "Yeast"]
+        );
+        assert_eq!(recipe.ingredient_lines[0].quantity.as_deref(), Some("1.25"));
+        let custom_unit = recipe.ingredient_lines[2]
+            .unit
+            .as_ref()
+            .expect("custom count unit");
+        assert_eq!(custom_unit.value, "Soup   Spoon");
+        assert_eq!(custom_unit.identity_key(), "count:custom:soup spoon");
+        assert_eq!(
+            recipe.ingredient_lines[1].qualitative_amount.as_deref(),
+            Some("to taste")
+        );
+
+        store
+            .rename_ingredient(flour.id, "Bread flour")
+            .expect("rename shared ingredient");
+        store
+            .save(RecipeInput {
+                id: None,
+                title: "Pancakes".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![RecipeIngredientLineInput {
+                    ingredient_id: flour.id,
+                    quantity: Some("2".into()),
+                    qualitative_amount: None,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::Mass,
+                        value: "kg".into(),
+                    }),
+                }],
+            })
+            .expect("link shared Ingredient from a second Recipe");
+        let reopened = RecipeStore::new(temporary_directory.path().join("recipes.sqlite"));
+        let renamed_recipe = reopened
+            .list(Some("bread flour"))
+            .expect("search ingredient name");
+
+        assert_eq!(renamed_recipe.len(), 2);
+        assert_eq!(
+            renamed_recipe[0].ingredient_lines[0].ingredient.name,
+            "Bread flour"
+        );
+        assert_eq!(renamed_recipe[0].ingredient_lines[0].position, 0);
+        assert_eq!(renamed_recipe[0].ingredient_lines[1].position, 1);
+    }
+
+    #[test]
+    fn ingredient_units_preserve_builtin_identity_and_normalize_custom_labels() {
+        let built_in_english = IngredientUnit {
+            kind: IngredientUnitKind::BuiltInCount,
+            value: "clove".into(),
+        };
+        let built_in_french = IngredientUnit {
+            kind: IngredientUnitKind::BuiltInCount,
+            value: "clove".into(),
+        };
+        let custom_one = IngredientUnit {
+            kind: IngredientUnitKind::CustomCount,
+            value: "  Soup   Spoon ".into(),
+        };
+        let custom_two = IngredientUnit {
+            kind: IngredientUnitKind::CustomCount,
+            value: "soup spoon".into(),
+        };
+
+        assert_eq!(
+            built_in_english.identity_key(),
+            built_in_french.identity_key()
+        );
+        assert_eq!(built_in_english.identity_key(), "count:builtin:clove");
+        assert_eq!(custom_one.identity_key(), custom_two.identity_key());
+        assert_eq!(custom_one.identity_key(), "count:custom:soup spoon");
+        assert_ne!(built_in_english.identity_key(), custom_one.identity_key());
+    }
+
+    #[test]
+    fn recipe_search_matches_any_term_by_title_then_ingredient_then_tag() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let store = RecipeStore::new(temporary_directory.path().join("recipes.sqlite"));
+        store.initialize().expect("initialize recipes");
+        let basil = store.create_ingredient("Basil").expect("create ingredient");
+
+        for (title, tags, ingredient_lines) in [
+            ("Basil cake", vec![], vec![]),
+            (
+                "Garden soup",
+                vec![],
+                vec![RecipeIngredientLineInput {
+                    ingredient_id: basil.id,
+                    quantity: Some("1".into()),
+                    qualitative_amount: None,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::BuiltInCount,
+                        value: "leaf".into(),
+                    }),
+                }],
+            ),
+            ("Summer pasta", vec!["fresh".into()], vec![]),
+        ] {
+            store
+                .save(RecipeInput {
+                    id: None,
+                    title: title.into(),
+                    description: None,
+                    recipe_yield: None,
+                    prep_time_minutes: None,
+                    cook_time_minutes: None,
+                    steps: vec![],
+                    tags,
+                    ingredient_lines,
+                })
+                .expect("save searchable recipe");
+        }
+
+        let results = store.list(Some("fresh basil")).expect("search recipes");
+
+        assert_eq!(
+            results
+                .iter()
+                .map(|recipe| recipe.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Basil cake", "Garden soup", "Summer pasta"]
+        );
     }
 }

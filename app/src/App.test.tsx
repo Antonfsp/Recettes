@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -17,6 +17,36 @@ type Settings = {
   themePreference: string
 }
 
+type Ingredient = {
+  id: number
+  name: string
+}
+
+type IngredientUnit = {
+  kind: string
+  value: string
+}
+
+type RecipeIngredientLine = {
+  position: number
+  ingredient: Ingredient
+  quantity: string | null
+  qualitativeAmount: string | null
+  unit: IngredientUnit | null
+}
+
+type RecipeIngredientLineInput = {
+  ingredientId: number
+  quantity: string | null
+  qualitativeAmount: string | null
+  unit: IngredientUnit | null
+}
+
+type RecipeInput = Omit<Recipe, 'id' | 'ingredientLineCount' | 'isComplete' | 'ingredientLines'> & {
+  id: number | null
+  ingredientLines: RecipeIngredientLineInput[]
+}
+
 type Recipe = {
   id: number
   title: string
@@ -26,7 +56,9 @@ type Recipe = {
   cookTimeMinutes: number | null
   steps: string[]
   tags: string[]
+  ingredientLines: RecipeIngredientLine[]
   ingredientLineCount: number
+  isComplete: boolean
 }
 
 let databaseDirectory: string
@@ -62,6 +94,20 @@ function installTemporarySettingsDatabase() {
       text TEXT NOT NULL,
       PRIMARY KEY (recipe_id, position)
     );
+    CREATE TABLE ingredients (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL
+    );
+    CREATE TABLE recipe_ingredient_lines (
+      recipe_id INTEGER NOT NULL,
+      position INTEGER NOT NULL,
+      ingredient_id INTEGER NOT NULL,
+      quantity TEXT,
+      qualitative_amount TEXT,
+      unit_kind TEXT,
+      unit_value TEXT,
+      PRIMARY KEY (recipe_id, position)
+    );
   `)
 }
 
@@ -70,7 +116,14 @@ function loadRecipe(id: number): Recipe {
     `SELECT id, title, description, recipe_yield AS recipeYield,
             prep_time_minutes AS prepTimeMinutes, cook_time_minutes AS cookTimeMinutes
      FROM recipes WHERE id = ?`,
-  ).get(id) as Omit<Recipe, 'steps' | 'tags' | 'ingredientLineCount'> & { recipeYield: number | null }
+  ).get(id)
+  if (!row) throw new Error(`Missing recipe ${id}`)
+  const recipeId = Number(row.id)
+  const title = String(row.title)
+  const description = row.description === null ? null : String(row.description)
+  const recipeYield = row.recipeYield === null ? null : Number(row.recipeYield)
+  const prepTimeMinutes = row.prepTimeMinutes === null ? null : Number(row.prepTimeMinutes)
+  const cookTimeMinutes = row.cookTimeMinutes === null ? null : Number(row.cookTimeMinutes)
 
   const steps = database.prepare(
     'SELECT text FROM recipe_steps WHERE recipe_id = ? ORDER BY position',
@@ -78,13 +131,51 @@ function loadRecipe(id: number): Recipe {
   const tags = database.prepare(
     'SELECT text FROM recipe_tags WHERE recipe_id = ? ORDER BY position',
   ).all(id) as { text: string }[]
+  const ingredientLines = database.prepare(
+    `SELECT l.position, i.id, i.name, l.quantity,
+            l.qualitative_amount AS qualitativeAmount,
+            l.unit_kind AS unitKind, l.unit_value AS unitValue
+     FROM recipe_ingredient_lines l
+     JOIN ingredients i ON i.id = l.ingredient_id
+     WHERE l.recipe_id = ? ORDER BY l.position`,
+  ).all(id) as Array<{
+    position: number
+    id: number
+    name: string
+    quantity: string | null
+    qualitativeAmount: string | null
+    unitKind: string | null
+    unitValue: string | null
+  }>
 
+  const lines = ingredientLines.map((line) => ({
+    position: line.position,
+    ingredient: { id: line.id, name: line.name },
+    quantity: line.quantity,
+    qualitativeAmount: line.qualitativeAmount,
+    unit: line.unitKind && line.unitValue
+      ? {
+          kind: line.unitKind === 'built_in_count'
+            ? 'builtInCount'
+            : line.unitKind === 'custom_count'
+              ? 'customCount'
+              : line.unitKind,
+          value: line.unitValue,
+        }
+      : null,
+  }))
   return {
-    ...row,
-    yield: row.recipeYield,
+    id: recipeId,
+    title,
+    description,
+    yield: recipeYield,
+    prepTimeMinutes,
+    cookTimeMinutes,
     steps: steps.map(({ text }) => text),
     tags: tags.map(({ text }) => text),
-    ingredientLineCount: 0,
+    ingredientLines: lines,
+    ingredientLineCount: lines.length,
+    isComplete: recipeYield !== null && recipeYield > 0 && lines.length > 0,
   }
 }
 
@@ -106,11 +197,28 @@ function installTauriSettingsBridge() {
 
     if (command === 'list_recipes') {
       const recipes = database.prepare('SELECT id FROM recipes').all() as { id: number }[]
-      return recipes.map(({ id }) => loadRecipe(id))
+      const allRecipes = recipes.map(({ id }) => loadRecipe(id))
+      const { query } = (args ?? {}) as { query: string | null }
+      if (!query?.trim()) return allRecipes
+      const terms = query.toLowerCase().trim().split(/\s+/)
+      const rank = (recipe: Recipe) => {
+        const containsTerm = (value: string) => terms.some((term) => value.toLowerCase().includes(term))
+        if (containsTerm(recipe.title)) return 0
+        if (recipe.ingredientLines.some((line) => containsTerm(line.ingredient.name))) return 1
+        if (recipe.tags.some(containsTerm)) return 2
+        return null
+      }
+      return allRecipes
+        .map((recipe) => ({ recipe, rank: rank(recipe) }))
+        .filter((result) => result.rank !== null)
+        .sort((left, right) =>
+          left.rank! - right.rank! || left.recipe.title.localeCompare(right.recipe.title),
+        )
+        .map(({ recipe }) => recipe)
     }
 
     if (command === 'save_recipe') {
-      const { recipe } = args as { recipe: Omit<Recipe, 'id' | 'ingredientLineCount'> & { id: number | null } }
+      const { recipe } = args as { recipe: RecipeInput }
       let id = recipe.id
       if (id === null) {
         const result = database.prepare(
@@ -126,6 +234,7 @@ function installTauriSettingsBridge() {
         ).run(recipe.title, recipe.description, recipe.yield, recipe.prepTimeMinutes, recipe.cookTimeMinutes, id)
         database.prepare('DELETE FROM recipe_steps WHERE recipe_id = ?').run(id)
         database.prepare('DELETE FROM recipe_tags WHERE recipe_id = ?').run(id)
+        database.prepare('DELETE FROM recipe_ingredient_lines WHERE recipe_id = ?').run(id)
       }
 
       const insertStep = database.prepare(
@@ -136,7 +245,37 @@ function installTauriSettingsBridge() {
         'INSERT INTO recipe_tags (recipe_id, position, text) VALUES (?, ?, ?)',
       )
       recipe.tags.forEach((text, position) => insertTag.run(id, position, text))
+      const insertLine = database.prepare(
+        `INSERT INTO recipe_ingredient_lines
+         (recipe_id, position, ingredient_id, quantity, qualitative_amount, unit_kind, unit_value)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      recipe.ingredientLines.forEach((line, position) => insertLine.run(
+        id,
+        position,
+        line.ingredientId,
+        line.quantity,
+        line.qualitativeAmount,
+        line.unit?.kind ?? null,
+        line.unit?.value ?? null,
+      ))
       return loadRecipe(id)
+    }
+
+    if (command === 'list_ingredients') {
+      return database.prepare('SELECT id, name FROM ingredients ORDER BY name COLLATE NOCASE').all()
+    }
+
+    if (command === 'create_ingredient') {
+      const { name } = args as { name: string }
+      const result = database.prepare('INSERT INTO ingredients (name) VALUES (?)').run(name.trim())
+      return { id: Number(result.lastInsertRowid), name: name.trim() }
+    }
+
+    if (command === 'rename_ingredient') {
+      const { id, name } = args as { id: number; name: string }
+      database.prepare('UPDATE ingredients SET name = ? WHERE id = ?').run(name.trim(), id)
+      return { id, name: name.trim() }
     }
 
     throw new Error(`Unexpected Tauri command: ${command}`)
@@ -271,6 +410,104 @@ describe('first-run experience', () => {
           }),
         }),
       )
+    })
+
+    it('adds and reorders Ingredient lines, then marks the Recipe complete', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      const user = userEvent.setup()
+      render(<App />)
+      await user.click(await screen.findByRole('button', { name: 'Add a recipe' }))
+      fireEvent.change(screen.getByRole('textbox', { name: 'Title' }), { target: { value: 'Bread' } })
+      fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), { target: { value: '2' } })
+
+      fireEvent.change(screen.getByRole('textbox', { name: 'New ingredient name' }), { target: { value: 'Flour' } })
+      await user.click(screen.getByRole('button', { name: 'Create and use' }))
+      fireEvent.change(screen.getByRole('textbox', { name: 'Quantity' }), { target: { value: '1.5' } })
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Unit' }), 'mass:kg')
+      await user.click(screen.getByRole('button', { name: 'Add ingredient line' }))
+
+      fireEvent.change(screen.getByRole('textbox', { name: 'New ingredient name' }), { target: { value: 'Salt' } })
+      await user.click(screen.getByRole('button', { name: 'Create and use' }))
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Amount type' }), 'qualitative')
+      fireEvent.change(screen.getByRole('textbox', { name: 'Qualitative amount' }), { target: { value: 'to taste' } })
+      await user.click(screen.getByRole('button', { name: 'Add ingredient line' }))
+
+      await user.click(screen.getByRole('button', { name: 'Move up Salt' }))
+      const lineItems = within(screen.getByRole('list', { name: 'Recipe ingredient lines' }))
+        .getAllByRole('listitem')
+        .map((item) => item.textContent)
+      expect(lineItems[0]).toContain('Salt')
+      expect(lineItems[1]).toContain('Flour')
+
+      await user.click(screen.getByRole('button', { name: 'Save recipe' }))
+      expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+      expect(screen.getByText('Complete')).toBeVisible()
+      expect(screen.getByText('Salt')).toBeVisible()
+      expect(screen.getByText('Flour')).toBeVisible()
+      expect(invoke).toHaveBeenLastCalledWith(
+        'save_recipe',
+        expect.objectContaining({
+          recipe: expect.objectContaining({
+            ingredientLines: [
+              expect.objectContaining({
+                ingredientId: 2,
+                quantity: null,
+                qualitativeAmount: 'to taste',
+                unit: null,
+              }),
+              expect.objectContaining({
+                ingredientId: 1,
+                quantity: '1.5',
+                qualitativeAmount: null,
+                unit: { kind: 'mass', value: 'kg' },
+              }),
+            ],
+          }),
+        }),
+      )
+
+      await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+      await user.click(screen.getByRole('button', { name: 'Rename Flour' }))
+      const ingredientName = screen.getByRole('textbox', { name: 'Ingredient name' })
+      fireEvent.change(ingredientName, { target: { value: 'Bread flour' } })
+      await user.click(screen.getByRole('button', { name: 'Save ingredient' }))
+      expect(screen.getByText('Bread flour')).toBeVisible()
+
+      await user.click(screen.getByRole('button', { name: 'Recipes' }))
+      expect(await screen.findByText('Bread flour')).toBeVisible()
+      expect(screen.getByText('Complete')).toBeVisible()
+    })
+
+    it('searches title, Ingredient name, and tags with title-first ranking and any-term matching', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`
+        INSERT INTO ingredients (id, name) VALUES (1, 'Basil');
+        INSERT INTO recipes (id, title) VALUES (1, 'Basil cake'), (2, 'Garden soup'), (3, 'Summer pasta');
+        INSERT INTO recipe_ingredient_lines
+          (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+          VALUES (2, 0, 1, '1', 'built_in_count', 'leaf');
+        INSERT INTO recipe_tags (recipe_id, position, text) VALUES (3, 0, 'fresh');
+      `)
+
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+      await user.type(screen.getByRole('searchbox', { name: 'Search recipes' }), 'fresh basil')
+
+      await waitFor(() => {
+        expect(screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)).toEqual([
+          'Basil cake',
+          'Garden soup',
+          'Summer pasta',
+        ])
+      })
+      expect(screen.getByText('1 leaf')).toBeVisible()
+
+      await user.click(screen.getByRole('button', { name: 'Settings' }))
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Language' }), 'fr')
+      await waitFor(() => expect(document.documentElement).toHaveAttribute('lang', 'fr'))
+      await user.click(screen.getByRole('button', { name: 'Recettes' }))
+      expect(await screen.findByText('1 feuille')).toBeVisible()
     })
   })
 

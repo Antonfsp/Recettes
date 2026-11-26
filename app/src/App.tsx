@@ -4,11 +4,35 @@ import './App.css'
 
 type Language = 'en' | 'fr'
 type Theme = 'system' | 'light' | 'dark'
-type Screen = 'recipes' | 'events' | 'settings' | 'new-recipe' | 'new-event'
+type Screen = 'recipes' | 'ingredients' | 'events' | 'settings' | 'new-recipe' | 'new-event'
 
 type Settings = {
   languagePreference: 'system' | Language
   themePreference: Theme
+}
+
+type Ingredient = {
+  id: number
+  name: string
+}
+
+type IngredientUnitKind = 'mass' | 'volume' | 'builtInCount' | 'customCount'
+
+type IngredientUnit = {
+  kind: IngredientUnitKind
+  value: string
+}
+
+type RecipeIngredientLineInput = {
+  ingredientId: number
+  quantity: string | null
+  qualitativeAmount: string | null
+  unit: IngredientUnit | null
+}
+
+type RecipeIngredientLine = RecipeIngredientLineInput & {
+  position: number
+  ingredient: Ingredient
 }
 
 type Recipe = {
@@ -20,6 +44,7 @@ type Recipe = {
   cookTimeMinutes: number | null
   steps: string[]
   tags: string[]
+  ingredientLines: RecipeIngredientLine[]
   ingredientLineCount: number
   isComplete: boolean
 }
@@ -33,11 +58,13 @@ type RecipeDraft = {
   cookTimeMinutes: string
   steps: string
   tags: string
+  ingredientLines: RecipeIngredientLineInput[]
 }
 
 const copy = {
   en: {
     recipes: 'Recipes',
+    ingredients: 'Ingredients',
     events: 'Events',
     settings: 'Settings',
     emptyTitle: 'Your recipe library starts here',
@@ -81,6 +108,37 @@ const copy = {
     noSearchResults: 'No recipes match your search.',
     loadRecipesError: 'The recipe library could not be loaded.',
     saveRecipeError: 'The recipe could not be saved.',
+    ingredientName: 'Ingredient name',
+    ingredientNameRequired: 'Enter an Ingredient name.',
+    newIngredientName: 'New ingredient name',
+    addIngredient: 'Add ingredient',
+    createAndUse: 'Create and use',
+    renameIngredient: 'Rename',
+    saveIngredient: 'Save ingredient',
+    loadIngredientsError: 'The Ingredient catalog could not be loaded.',
+    saveIngredientError: 'The Ingredient could not be saved.',
+    addIngredientLine: 'Add ingredient line',
+    editIngredientLine: 'Edit line',
+    updateIngredientLine: 'Update ingredient line',
+    ingredientLines: 'Recipe ingredient lines',
+    chooseIngredient: 'Choose an ingredient',
+    amountType: 'Amount type',
+    numericAmount: 'Numeric',
+    qualitative: 'Qualitative',
+    quantity: 'Quantity',
+    qualitativeAmount: 'Qualitative amount',
+    qualitativeRequired: 'Enter a qualitative amount.',
+    quantityRequired: 'Enter a valid decimal quantity.',
+    customUnitRequired: 'Enter a custom count unit.',
+    unitRequired: 'Choose a valid unit.',
+    unit: 'Unit',
+    massUnits: 'Mass',
+    volumeUnits: 'Volume',
+    countUnits: 'Count',
+    customCountUnit: 'Custom count unit',
+    moveUp: 'Move up',
+    moveDown: 'Move down',
+    remove: 'Remove',
     eventEntryTitle: 'Plan an event',
     eventEntryDescription: 'Event planning will be available in a later milestone.',
     backToRecipes: 'Back to recipes',
@@ -88,6 +146,7 @@ const copy = {
   },
   fr: {
     recipes: 'Recettes',
+    ingredients: 'Ingrédients',
     events: 'Événements',
     settings: 'Paramètres',
     emptyTitle: 'Votre bibliothèque de recettes commence ici',
@@ -131,6 +190,37 @@ const copy = {
     noSearchResults: 'Aucune recette ne correspond à votre recherche.',
     loadRecipesError: 'La bibliothèque de recettes n’a pas pu être chargée.',
     saveRecipeError: 'La recette n’a pas pu être enregistrée.',
+    ingredientName: 'Nom de l’ingrédient',
+    ingredientNameRequired: 'Saisissez un nom d’ingrédient.',
+    newIngredientName: 'Nom du nouvel ingrédient',
+    addIngredient: 'Ajouter un ingrédient',
+    createAndUse: 'Créer et utiliser',
+    renameIngredient: 'Renommer',
+    saveIngredient: 'Enregistrer l’ingrédient',
+    loadIngredientsError: 'Le catalogue d’ingrédients n’a pas pu être chargé.',
+    saveIngredientError: 'L’ingrédient n’a pas pu être enregistré.',
+    addIngredientLine: 'Ajouter à la recette',
+    editIngredientLine: 'Modifier la ligne',
+    updateIngredientLine: 'Enregistrer la ligne',
+    ingredientLines: 'Ingrédients de la recette',
+    chooseIngredient: 'Choisir un ingrédient',
+    amountType: 'Type de quantité',
+    numericAmount: 'Numérique',
+    qualitative: 'Qualitative',
+    quantity: 'Quantité',
+    qualitativeAmount: 'Quantité qualitative',
+    qualitativeRequired: 'Saisissez une quantité qualitative.',
+    quantityRequired: 'Saisissez une quantité décimale valide.',
+    customUnitRequired: 'Saisissez une unité de comptage personnalisée.',
+    unitRequired: 'Choisissez une unité valide.',
+    unit: 'Unité',
+    massUnits: 'Masse',
+    volumeUnits: 'Volume',
+    countUnits: 'Comptage',
+    customCountUnit: 'Unité personnalisée',
+    moveUp: 'Monter',
+    moveDown: 'Descendre',
+    remove: 'Retirer',
     eventEntryTitle: 'Planifier un événement',
     eventEntryDescription: 'La planification des événements sera disponible dans une prochaine étape.',
     backToRecipes: 'Retour aux recettes',
@@ -142,12 +232,21 @@ function getSystemLanguage(): Language {
   return navigator.language.toLowerCase().startsWith('fr') ? 'fr' : 'en'
 }
 
+function isIngredientUnitKind(value: string | undefined): value is IngredientUnitKind {
+  return value === 'mass' || value === 'volume' || value === 'builtInCount' || value === 'customCount'
+}
+
 function App() {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [recipes, setRecipes] = useState<Recipe[]>([])
+  const [ingredients, setIngredients] = useState<Ingredient[]>([])
   const [recipeSearch, setRecipeSearch] = useState('')
   const [recipeDraft, setRecipeDraft] = useState<RecipeDraft | null>(null)
   const [recipeError, setRecipeError] = useState<string | null>(null)
+  const [ingredientName, setIngredientName] = useState('')
+  const [editingIngredientId, setEditingIngredientId] = useState<number | null>(null)
+  const [editingIngredientName, setEditingIngredientName] = useState('')
+  const [ingredientError, setIngredientError] = useState<string | null>(null)
   const [savingRecipe, setSavingRecipe] = useState(false)
   const [activeScreen, setActiveScreen] = useState<Screen>('recipes')
   const [systemDark, setSystemDark] = useState(false)
@@ -170,12 +269,27 @@ function App() {
 
   useEffect(() => {
     let active = true
-    invoke<Recipe[]>('list_recipes')
+    invoke<Recipe[]>('list_recipes', { query: recipeSearch.trim() || null })
       .then((loadedRecipes) => {
         if (active) setRecipes(loadedRecipes)
       })
       .catch(() => {
         if (active) setError(copy[getSystemLanguage()].loadRecipesError)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [recipeSearch])
+
+  useEffect(() => {
+    let active = true
+    invoke<Ingredient[]>('list_ingredients')
+      .then((loadedIngredients) => {
+        if (active) setIngredients(loadedIngredients)
+      })
+      .catch(() => {
+        if (active) setError(copy[getSystemLanguage()].loadIngredientsError)
       })
 
     return () => {
@@ -202,11 +316,11 @@ function App() {
         : 'light'
       : settings?.themePreference ?? (systemDark ? 'dark' : 'light')
   const text = copy[language]
-  const filteredRecipes = [...recipes]
-    .sort((left, right) => left.title.localeCompare(right.title, language, { sensitivity: 'base' }))
-    .filter((recipe) =>
-      recipe.title.toLocaleLowerCase().includes(recipeSearch.trim().toLocaleLowerCase()),
-    )
+  const displayedRecipes = recipeSearch.trim()
+    ? recipes
+    : [...recipes].sort((left, right) =>
+        left.title.localeCompare(right.title, language, { sensitivity: 'base' }),
+      )
 
   function openRecipeForm(recipe?: Recipe) {
     setRecipeError(null)
@@ -220,6 +334,12 @@ function App() {
           cookTimeMinutes: recipe.cookTimeMinutes?.toString() ?? '',
           steps: recipe.steps.join('\n'),
           tags: recipe.tags.join(', '),
+          ingredientLines: recipe.ingredientLines.map((line) => ({
+            ingredientId: line.ingredient.id,
+            quantity: line.quantity,
+            qualitativeAmount: line.qualitativeAmount,
+            unit: line.unit,
+          })),
         }
       : {
           id: null,
@@ -230,6 +350,7 @@ function App() {
           cookTimeMinutes: '',
           steps: '',
           tags: '',
+          ingredientLines: [],
         })
     setActiveScreen('new-recipe')
   }
@@ -272,6 +393,60 @@ function App() {
     }
   }
 
+  async function createIngredient(name: string): Promise<Ingredient> {
+    const created = await invoke<Ingredient>('create_ingredient', { name })
+    setIngredients((current) =>
+      [...current, created].sort((left, right) =>
+        left.name.localeCompare(right.name, language, { sensitivity: 'base' }),
+      ),
+    )
+    return created
+  }
+
+  async function handleAddIngredient(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setIngredientError(null)
+    try {
+      await createIngredient(ingredientName)
+      setIngredientName('')
+    } catch {
+      setIngredientError(text.saveIngredientError)
+    }
+  }
+
+  async function handleRenameIngredient(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (editingIngredientId === null) return
+    setIngredientError(null)
+    let renamed: Ingredient
+    try {
+      renamed = await invoke<Ingredient>('rename_ingredient', {
+        id: editingIngredientId,
+        name: editingIngredientName,
+      })
+    } catch {
+      setIngredientError(text.saveIngredientError)
+      return
+    }
+
+    setIngredients((current) =>
+      current
+        .map((ingredient) => ingredient.id === renamed.id ? renamed : ingredient)
+        .sort((left, right) =>
+          left.name.localeCompare(right.name, language, { sensitivity: 'base' }),
+        ),
+    )
+    setEditingIngredientId(null)
+    try {
+      const loadedRecipes = await invoke<Recipe[]>('list_recipes', {
+        query: recipeSearch.trim() || null,
+      })
+      setRecipes(loadedRecipes)
+    } catch {
+      setError(text.loadRecipesError)
+    }
+  }
+
   useEffect(() => {
     document.documentElement.lang = language
     document.documentElement.dataset.theme = theme
@@ -300,6 +475,14 @@ function App() {
             onClick={() => setActiveScreen('recipes')}
           >
             {text.recipes}
+          </button>
+          <button
+            type="button"
+            className={activeScreen === 'ingredients' ? 'nav-item active' : 'nav-item'}
+            aria-current={activeScreen === 'ingredients' ? 'page' : undefined}
+            onClick={() => setActiveScreen('ingredients')}
+          >
+            {text.ingredients}
           </button>
           <button
             type="button"
@@ -353,9 +536,10 @@ function App() {
             {recipes.length === 0 && <p className="empty-list-label">{text.noRecipes}</p>}
             {recipes.length > 0 && (
               <RecipeList
-                recipes={filteredRecipes}
+                recipes={displayedRecipes}
                 search={recipeSearch}
                 text={text}
+                language={language}
                 onSearchChange={setRecipeSearch}
                 onAdd={() => openRecipeForm()}
                 onEdit={openRecipeForm}
@@ -436,6 +620,16 @@ function App() {
                     onChange={(event) => setRecipeDraft({ ...recipeDraft, tags: event.target.value })}
                   />
                 </label>
+                <RecipeIngredientEditor
+                  ingredients={ingredients}
+                  lines={recipeDraft.ingredientLines}
+                  text={text}
+                  language={language}
+                  onLinesChange={(ingredientLines) =>
+                    setRecipeDraft({ ...recipeDraft, ingredientLines })
+                  }
+                  onCreateIngredient={createIngredient}
+                />
                 {recipeError && <p className="recipe-error" role="alert">{recipeError}</p>}
                 <div className="recipe-form-actions">
                   <button type="submit" className="button button-primary" disabled={savingRecipe}>
@@ -454,6 +648,68 @@ function App() {
                 </div>
               </form>
             )}
+          </section>
+        )}
+
+        {activeScreen === 'ingredients' && (
+          <section aria-labelledby="page-title">
+            <div className="page-heading">
+              <p className="eyebrow">{language === 'fr' ? 'CATALOGUE' : 'CATALOG'}</p>
+              <h1 id="page-title">{text.ingredients}</h1>
+            </div>
+            <form className="ingredient-create-form" onSubmit={handleAddIngredient}>
+              <label>
+                <span>{text.newIngredientName}</span>
+                <input
+                  aria-label={text.newIngredientName}
+                  required
+                  value={ingredientName}
+                  onChange={(event) => setIngredientName(event.target.value)}
+                />
+              </label>
+              <button type="submit" className="button button-primary">{text.addIngredient}</button>
+            </form>
+            {ingredientError && <p className="recipe-error" role="alert">{ingredientError}</p>}
+            <ul className="ingredient-catalog">
+              {ingredients.map((ingredient) => (
+                <li key={ingredient.id}>
+                  {editingIngredientId === ingredient.id ? (
+                    <form className="ingredient-rename-form" onSubmit={handleRenameIngredient}>
+                      <label>
+                        <span>{text.ingredientName}</span>
+                        <input
+                          required
+                          value={editingIngredientName}
+                          onChange={(event) => setEditingIngredientName(event.target.value)}
+                        />
+                      </label>
+                      <button type="submit" className="button button-primary">{text.saveIngredient}</button>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        onClick={() => setEditingIngredientId(null)}
+                      >
+                        {text.cancel}
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <span>{ingredient.name}</span>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        onClick={() => {
+                          setEditingIngredientId(ingredient.id)
+                          setEditingIngredientName(ingredient.name)
+                        }}
+                      >
+                        {text.renameIngredient} {ingredient.name}
+                      </button>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
           </section>
         )}
 
@@ -541,10 +797,44 @@ function App() {
 
 type RecipeListText = (typeof copy)[Language]
 
+const countUnitLabels: Record<Language, Record<string, string>> = {
+  en: {
+    piece: 'piece',
+    clove: 'clove',
+    can: 'can',
+    bunch: 'bunch',
+    slice: 'slice',
+    leaf: 'leaf',
+    sprig: 'sprig',
+  },
+  fr: {
+    piece: 'pièce',
+    clove: 'gousse',
+    can: 'boîte',
+    bunch: 'botte',
+    slice: 'tranche',
+    leaf: 'feuille',
+    sprig: 'brin',
+  },
+}
+
+function ingredientUnitLabel(unit: IngredientUnit, language: Language): string {
+  if (unit.kind === 'builtInCount') return countUnitLabels[language][unit.value] ?? unit.value
+  return unit.value
+}
+
+function formatIngredientAmount(line: RecipeIngredientLine, language: Language): string {
+  if (line.qualitativeAmount) return line.qualitativeAmount
+  if (!line.quantity || !line.unit) return ''
+  const quantity = language === 'fr' ? line.quantity.replace('.', ',') : line.quantity
+  return `${quantity} ${ingredientUnitLabel(line.unit, language)}`
+}
+
 function RecipeList({
   recipes,
   search,
   text,
+  language,
   onSearchChange,
   onAdd,
   onEdit,
@@ -552,6 +842,7 @@ function RecipeList({
   recipes: Recipe[]
   search: string
   text: RecipeListText
+  language: Language
   onSearchChange: (value: string) => void
   onAdd: () => void
   onEdit: (recipe?: Recipe) => void
@@ -606,6 +897,16 @@ function RecipeList({
                   {recipe.steps.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}
                 </ol>
               )}
+              {recipe.ingredientLines.length > 0 && (
+                <ol className="recipe-ingredient-lines" aria-label={text.ingredientLines}>
+                  {recipe.ingredientLines.map((line) => (
+                    <li key={`${line.position}-${line.ingredient.id}`}>
+                      <span>{line.ingredient.name}</span>
+                      <span>{formatIngredientAmount(line, language)}</span>
+                    </li>
+                  ))}
+                </ol>
+              )}
               {recipe.tags.length > 0 && (
                 <ul className="recipe-tags" aria-label={text.tags}>
                   {recipe.tags.map((tag, index) => <li key={`${tag}-${index}`}>{tag}</li>)}
@@ -616,6 +917,287 @@ function RecipeList({
         </div>
       )}
     </div>
+  )
+}
+
+function RecipeIngredientEditor({
+  ingredients,
+  lines,
+  text,
+  language,
+  onLinesChange,
+  onCreateIngredient,
+}: {
+  ingredients: Ingredient[]
+  lines: RecipeIngredientLineInput[]
+  text: RecipeListText
+  language: Language
+  onLinesChange: (lines: RecipeIngredientLineInput[]) => void
+  onCreateIngredient: (name: string) => Promise<Ingredient>
+}) {
+  const [selectedIngredientId, setSelectedIngredientId] = useState('')
+  const [newIngredientName, setNewIngredientName] = useState('')
+  const [amountType, setAmountType] = useState<'numeric' | 'qualitative'>('numeric')
+  const [quantity, setQuantity] = useState('')
+  const [qualitativeAmount, setQualitativeAmount] = useState('')
+  const [unitSelection, setUnitSelection] = useState('mass:g')
+  const [customUnit, setCustomUnit] = useState('')
+  const [editingLineIndex, setEditingLineIndex] = useState<number | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  async function createAndSelectIngredient() {
+    setError(null)
+    if (!newIngredientName.trim()) {
+      setError(text.ingredientNameRequired)
+      return
+    }
+    try {
+      const ingredient = await onCreateIngredient(newIngredientName)
+      setSelectedIngredientId(ingredient.id.toString())
+      setNewIngredientName('')
+    } catch {
+      setError(text.saveIngredientError)
+    }
+  }
+
+  function addLine() {
+    const ingredientId = Number(selectedIngredientId)
+    if (!Number.isInteger(ingredientId) || ingredientId <= 0) {
+      setError(text.chooseIngredient)
+      return
+    }
+
+    if (amountType === 'qualitative') {
+      if (!qualitativeAmount.trim()) {
+        setError(text.qualitativeRequired)
+        return
+      }
+      const updatedLine = {
+        ingredientId,
+        quantity: null,
+        qualitativeAmount: qualitativeAmount.trim(),
+        unit: null,
+      }
+      updateLines(updatedLine)
+      setQualitativeAmount('')
+    } else {
+      if (!/^\d+(?:[.,]\d+)?$/.test(quantity.trim())) {
+        setError(text.quantityRequired)
+        return
+      }
+      const [kind, value] = unitSelection.split(':')
+      if (!isIngredientUnitKind(kind)) {
+        setError(text.unitRequired)
+        return
+      }
+      if (kind === 'customCount' && !customUnit.trim()) {
+        setError(text.customUnitRequired)
+        return
+      }
+      const updatedLine = {
+        ingredientId,
+        quantity: quantity.trim(),
+        qualitativeAmount: null,
+        unit: {
+          kind,
+          value: kind === 'customCount' ? customUnit.trim() : value ?? '',
+        },
+      }
+      updateLines(updatedLine)
+      setQuantity('')
+    }
+    setError(null)
+  }
+
+  function updateLines(line: RecipeIngredientLineInput) {
+    if (editingLineIndex === null) {
+      onLinesChange([...lines, line])
+    } else {
+      onLinesChange(lines.map((current, index) => index === editingLineIndex ? line : current))
+      setEditingLineIndex(null)
+    }
+  }
+
+  function editLine(index: number, line: RecipeIngredientLineInput) {
+    setEditingLineIndex(index)
+    setSelectedIngredientId(line.ingredientId.toString())
+    setAmountType(line.quantity === null ? 'qualitative' : 'numeric')
+    setQuantity(line.quantity ?? '')
+    setQualitativeAmount(line.qualitativeAmount ?? '')
+    if (line.unit) {
+      setUnitSelection(`${line.unit.kind}:${line.unit.kind === 'customCount' ? 'custom' : line.unit.value}`)
+      if (line.unit.kind === 'customCount') setCustomUnit(line.unit.value)
+    }
+  }
+
+  function moveLine(index: number, offset: -1 | 1) {
+    const destination = index + offset
+    if (destination < 0 || destination >= lines.length) return
+    const nextLines = [...lines]
+    const currentLine = nextLines[index]
+    nextLines[index] = nextLines[destination]
+    nextLines[destination] = currentLine
+    onLinesChange(nextLines)
+    setEditingLineIndex(null)
+  }
+
+  return (
+    <section className="ingredient-line-editor" aria-labelledby="ingredient-lines-heading">
+      <h2 id="ingredient-lines-heading">{text.ingredientLines}</h2>
+      <ol className="recipe-ingredient-lines" aria-label={text.ingredientLines}>
+        {lines.map((line, index) => {
+          const ingredient = ingredients.find((candidate) => candidate.id === line.ingredientId)
+          const preview: RecipeIngredientLine = {
+            ...line,
+            position: index,
+            ingredient: ingredient ?? { id: line.ingredientId, name: '' },
+          }
+          return (
+            <li key={`${line.ingredientId}-${index}`}>
+              <span>
+                <strong>{preview.ingredient.name}</strong>
+                {formatIngredientAmount(preview, language) && ` — ${formatIngredientAmount(preview, language)}`}
+              </span>
+              <span className="ingredient-line-actions">
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  aria-label={`${text.editIngredientLine} ${preview.ingredient.name}`}
+                  onClick={() => editLine(index, line)}
+                >
+                  {text.editIngredientLine}
+                </button>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  aria-label={`${text.moveUp} ${preview.ingredient.name}`}
+                  disabled={index === 0}
+                  onClick={() => moveLine(index, -1)}
+                >
+                  {text.moveUp}
+                </button>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  aria-label={`${text.moveDown} ${preview.ingredient.name}`}
+                  disabled={index === lines.length - 1}
+                  onClick={() => moveLine(index, 1)}
+                >
+                  {text.moveDown}
+                </button>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  aria-label={`${text.remove} ${preview.ingredient.name}`}
+                  onClick={() => {
+                    onLinesChange(lines.filter((_, lineIndex) => lineIndex !== index))
+                    if (editingLineIndex === index) setEditingLineIndex(null)
+                  }}
+                >
+                  {text.remove}
+                </button>
+              </span>
+            </li>
+          )
+        })}
+      </ol>
+      <div className="ingredient-line-form">
+        <label>
+          <span>{text.chooseIngredient}</span>
+          <select
+            aria-label={text.chooseIngredient}
+            value={selectedIngredientId}
+            onChange={(event) => setSelectedIngredientId(event.target.value)}
+          >
+            <option value="">{text.chooseIngredient}</option>
+            {ingredients.map((ingredient) => (
+              <option key={ingredient.id} value={ingredient.id}>{ingredient.name}</option>
+            ))}
+          </select>
+        </label>
+        <div className="ingredient-inline-create">
+          <label>
+            <span>{text.newIngredientName}</span>
+            <input
+              aria-label={text.newIngredientName}
+              value={newIngredientName}
+              onChange={(event) => setNewIngredientName(event.target.value)}
+            />
+          </label>
+          <button type="button" className="button button-secondary" onClick={createAndSelectIngredient}>
+            {text.createAndUse}
+          </button>
+        </div>
+        <label>
+          <span>{text.amountType}</span>
+          <select
+            aria-label={text.amountType}
+            value={amountType}
+            onChange={(event) => setAmountType(event.target.value as 'numeric' | 'qualitative')}
+          >
+            <option value="numeric">{text.numericAmount}</option>
+            <option value="qualitative">{text.qualitative}</option>
+          </select>
+        </label>
+        {amountType === 'numeric' ? (
+          <div className="ingredient-amount-fields">
+            <label>
+              <span>{text.quantity}</span>
+              <input
+                aria-label={text.quantity}
+                inputMode="decimal"
+                value={quantity}
+                onChange={(event) => setQuantity(event.target.value)}
+              />
+            </label>
+            <label>
+              <span>{text.unit}</span>
+              <select
+                aria-label={text.unit}
+                value={unitSelection}
+                onChange={(event) => setUnitSelection(event.target.value)}
+              >
+                <optgroup label={text.massUnits}>
+                  <option value="mass:g">g</option>
+                  <option value="mass:kg">kg</option>
+                </optgroup>
+                <optgroup label={text.volumeUnits}>
+                  <option value="volume:ml">ml</option>
+                  <option value="volume:l">L</option>
+                </optgroup>
+                <optgroup label={text.countUnits}>
+                  {Object.entries(countUnitLabels.en).map(([code]) => (
+                    <option key={code} value={`builtInCount:${code}`}>
+                      {countUnitLabels[language][code]}
+                    </option>
+                  ))}
+                  <option value="customCount">{text.customCountUnit}</option>
+                </optgroup>
+              </select>
+            </label>
+            {unitSelection === 'customCount' && (
+              <label>
+                <span>{text.customCountUnit}</span>
+                <input value={customUnit} onChange={(event) => setCustomUnit(event.target.value)} />
+              </label>
+            )}
+          </div>
+        ) : (
+          <label>
+            <span>{text.qualitativeAmount}</span>
+            <input
+              aria-label={text.qualitativeAmount}
+              value={qualitativeAmount}
+              onChange={(event) => setQualitativeAmount(event.target.value)}
+            />
+          </label>
+        )}
+        {error && <p className="recipe-error" role="alert">{error}</p>}
+        <button type="button" className="button button-secondary" onClick={addLine}>
+          {editingLineIndex === null ? text.addIngredientLine : text.updateIngredientLine}
+        </button>
+      </div>
+    </section>
   )
 }
 
