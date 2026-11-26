@@ -1,11 +1,10 @@
 # Recettes
 
-Recettes is a planned, local-first desktop app for organizing recipes and
-planning event menus. It is designed for a chef who needs to scale recipes for
-different guest counts and see the combined ingredient requirements for an
-event.
+Recettes is a local-first desktop app for organizing recipes and planning event
+menus. It is designed for a chef who needs to scale recipes for different guest
+counts and see the combined ingredient requirements for an event.
 
-## Planned features
+## Product direction
 
 - A searchable recipe library and shared ingredient catalog.
 - Events organized into meal services, courses, and recipe entries.
@@ -13,10 +12,31 @@ event.
 - Printable PDFs for recipes, event menus, and shopping lists.
 - English and French interface, with local storage and manual backup/restore.
 
-The product specification currently targets Linux Mint 22.3 on amd64 for the
-first release, distributed as a Debian package. Windows, macOS, and broader
-Linux support are planned for later. The application has not yet been
-implemented in this workspace.
+The first release targets Linux Mint 22.3 on amd64, distributed as a Debian
+package. Windows, macOS, and broader Linux support are planned for later.
+
+## Development
+
+The current implementation is the Tauri/React app shell: it opens on the Recipe
+library, provides English/French first-run guidance and Recipes/Events
+navigation, and persists language and appearance preferences in local SQLite.
+Recipe and Event creation flows are subsequent milestones.
+
+Install the prerequisites for [Tauri on Linux](https://v2.tauri.app/start/prerequisites/),
+then run:
+
+```sh
+npm --prefix app install
+npm --prefix app run tauri:dev
+```
+
+Run the frontend integration tests, typecheck, and production frontend build
+with:
+
+```sh
+npm --prefix app test
+npm --prefix app run build
+```
 
 ## Project documents
 
@@ -32,6 +52,6 @@ implemented in this workspace.
 
 ## Current status
 
-This repository currently contains project documentation only; there is no
-application code or test suite yet. The initial implementation and its tests
-will be developed in small milestones based on the specification.
+The application is being developed in small milestones based on the product
+specification. The current UI-to-Tauri settings contract is covered by
+integration tests using temporary SQLite databases.
