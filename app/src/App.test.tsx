@@ -324,12 +324,98 @@ function loadEvent(id: number) {
     }
   })
   const dated = services.map((service) => service.dateTime).filter(Boolean) as string[]
+  const aggregateEntries = (selectedServices: typeof services) => {
+    const numeric = new Map<string, {
+      position: number
+      ingredient: Ingredient
+      displayQuantity: string
+      unit: IngredientUnit
+    }>()
+    const qualitative: Array<{
+      position: number
+      ingredient: Ingredient
+      displayQuantity: null
+      qualitativeAmount: string
+      unit: null
+    }> = []
+    for (const service of selectedServices) {
+      for (const course of service.courses) {
+        for (const entry of course.entries) {
+          for (const line of entry.ingredientLines) {
+            if (line.qualitativeAmount) {
+              qualitative.push({
+                position: qualitative.length,
+                ingredient: line.ingredient,
+                displayQuantity: null,
+                qualitativeAmount: line.qualitativeAmount,
+                unit: null,
+              })
+            } else if (line.displayQuantity && line.unit) {
+              let gramsOrMl = Number(line.displayQuantity)
+              if (line.unit.kind === 'mass' && line.unit.value === 'kg') gramsOrMl *= 1000
+              if (line.unit.kind === 'volume' && line.unit.value === 'l') gramsOrMl *= 1000
+              const key = line.unit.kind === 'mass'
+                ? `mass:${line.ingredient.id}`
+                : line.unit.kind === 'volume'
+                  ? `volume:${line.ingredient.id}`
+                  : `count:${line.unit.kind}:${line.unit.value}:${line.ingredient.id}`
+              const existing = numeric.get(key)
+              const existingValue = existing
+                ? Number(existing.displayQuantity) * (existing.unit.kind === 'mass' && existing.unit.value === 'kg' ? 1000 : 1)
+                : 0
+              const total = existingValue + gramsOrMl
+              if (line.unit.kind === 'mass') {
+                numeric.set(key, {
+                  position: numeric.size,
+                  ingredient: line.ingredient,
+                  displayQuantity: total >= 1000 ? String(total / 1000) : String(total),
+                  unit: { kind: 'mass', value: total >= 1000 ? 'kg' : 'g' },
+                })
+              } else if (line.unit.kind === 'volume') {
+                numeric.set(key, {
+                  position: numeric.size,
+                  ingredient: line.ingredient,
+                  displayQuantity: total >= 1000 ? String(total / 1000) : String(total),
+                  unit: { kind: 'volume', value: total >= 1000 ? 'l' : 'ml' },
+                })
+              } else {
+                numeric.set(key, {
+                  position: numeric.size,
+                  ingredient: line.ingredient,
+                  displayQuantity: String(existingValue + gramsOrMl),
+                  unit: line.unit,
+                })
+              }
+            }
+          }
+        }
+      }
+    }
+    return {
+      numericLines: [...numeric.values()].map((line) => ({
+        ...line,
+        qualitativeAmount: null,
+      })),
+      qualitativeLines: qualitative,
+    }
+  }
+  const shoppingMealServices = services.map((service) => {
+    const total = aggregateEntries([service])
+    return {
+      id: service.id,
+      name: service.name,
+      numericLines: total.numericLines,
+      qualitativeLines: total.qualitativeLines,
+    }
+  })
+  const eventTotal = aggregateEntries(services)
   return {
     id: event.id,
     name: event.name,
     guestCount: event.guestCount,
     dateRange: dated.length ? { start: dated.sort()[0], end: dated.sort().at(-1)! } : null,
     mealServices: services,
+    shoppingList: { mealServices: shoppingMealServices, eventTotal },
   }
 }
 
@@ -806,6 +892,41 @@ describe('first-run experience', () => {
     expect(scaledLists).toHaveLength(2)
     expect(scaledLists[0]).toHaveTextContent('6 g')
     expect(scaledLists[1]).toHaveTextContent('6 g')
+  })
+
+  it('shows read-only per-service and combined shopping totals', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO ingredients (id, name) VALUES (1, 'Flour'), (2, 'Salt');
+      INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Bread', 4);
+      INSERT INTO recipe_ingredient_lines
+        (recipe_id, position, ingredient_id, quantity, qualitative_amount, unit_kind, unit_value)
+        VALUES
+          (1, 0, 1, '500', NULL, 'mass', 'g'),
+          (1, 1, 2, NULL, 'to taste', NULL, NULL);
+      INSERT INTO events (id, name, guest_count) VALUES (1, 'Banquet', 8);
+      INSERT INTO meal_services (id, event_id, name, guest_count, position) VALUES
+        (1, 1, 'Lunch', NULL, 0),
+        (2, 1, 'Dinner', NULL, 1);
+      INSERT INTO courses (id, meal_service_id, name, guest_count, position) VALUES
+        (1, 1, 'Main', NULL, 0),
+        (2, 2, 'Main', NULL, 0);
+      INSERT INTO event_recipe_entries (id, course_id, recipe_id, guest_count, position) VALUES
+        (1, 1, 1, NULL, 0),
+        (2, 2, 1, NULL, 0);
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+
+    expect(await screen.findByRole('heading', { name: 'Banquet' })).toBeVisible()
+    expect(screen.getByRole('heading', { name: 'Shopping list' })).toBeVisible()
+    expect(screen.getAllByRole('region', { name: /shopping list/i })).toHaveLength(4)
+    expect(screen.getAllByText('1 kg').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getAllByText('2 kg')).toHaveLength(1)
+    expect(screen.getAllByText('to taste').length).toBeGreaterThanOrEqual(2)
   })
 
   it('resolves guest counts from entry, Course, Meal service and Event with localized scaling', async () => {

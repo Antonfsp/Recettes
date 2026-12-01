@@ -301,6 +301,39 @@ pub struct ScaledIngredientLine {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ShoppingLine {
+    pub position: usize,
+    pub ingredient: Ingredient,
+    pub display_quantity: Option<String>,
+    pub qualitative_amount: Option<String>,
+    pub unit: Option<IngredientUnit>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShoppingTotal {
+    pub numeric_lines: Vec<ShoppingLine>,
+    pub qualitative_lines: Vec<ShoppingLine>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MealServiceShoppingList {
+    pub id: i64,
+    pub name: String,
+    pub numeric_lines: Vec<ShoppingLine>,
+    pub qualitative_lines: Vec<ShoppingLine>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShoppingList {
+    pub meal_services: Vec<MealServiceShoppingList>,
+    pub event_total: ShoppingTotal,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EventRecipeEntry {
     pub id: i64,
     pub recipe_id: i64,
@@ -362,6 +395,7 @@ pub struct Event {
     pub guest_count: i64,
     pub date_range: Option<EventDateRange>,
     pub meal_services: Vec<MealService>,
+    pub shopping_list: ShoppingList,
 }
 
 pub struct EventStore {
@@ -1109,6 +1143,7 @@ impl EventStore {
                 end: dated.iter().max().unwrap().clone(),
             })
         };
+        let shopping_list = build_shopping_list(connection, &meal_services)?;
         let _ = undated;
         Ok(Event {
             id,
@@ -1116,6 +1151,7 @@ impl EventStore {
             guest_count,
             date_range,
             meal_services,
+            shopping_list,
         })
     }
 
@@ -1250,6 +1286,273 @@ fn normalize_decimal(value: &str) -> Result<String, String> {
         Some(fraction) => format!("{integer}.{fraction}"),
         None => integer.to_owned(),
     })
+}
+
+#[derive(Clone)]
+struct NumericAccumulator {
+    key: String,
+    ingredient: Ingredient,
+    unit: IngredientUnit,
+    numerator: i128,
+    denominator: i128,
+}
+
+fn exact_scaled_fraction(
+    quantity: &str,
+    recipe_yield: i64,
+    guest_count: i64,
+) -> Result<(i128, i128), String> {
+    let (integer, fraction) = quantity.split_once('.').unwrap_or((quantity, ""));
+    let integer = if integer.is_empty() { "0" } else { integer };
+    let mut numerator = integer
+        .parse::<i128>()
+        .map_err(|_| "Ingredient quantity must be a decimal number.".to_string())?;
+    let mut denominator: i128 = 1;
+    for digit in fraction.chars() {
+        let digit = digit
+            .to_digit(10)
+            .ok_or("Ingredient quantity must be a decimal number.")?;
+        numerator = numerator
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(i128::from(digit)))
+            .ok_or("Scaled ingredient quantity is too large.")?;
+        denominator = denominator
+            .checked_mul(10)
+            .ok_or("Scaled ingredient quantity is too large.")?;
+    }
+    let numerator = numerator
+        .checked_mul(i128::from(guest_count))
+        .ok_or("Scaled ingredient quantity is too large.")?;
+    let denominator = denominator
+        .checked_mul(i128::from(recipe_yield))
+        .ok_or("Scaled ingredient quantity is too large.")?;
+    Ok((numerator, denominator))
+}
+
+fn greatest_common_divisor(left: i128, right: i128) -> i128 {
+    let mut left = left.abs();
+    let mut right = right.abs();
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+fn add_fraction(accumulator: &mut (i128, i128), left: i128, right: i128) {
+    let divisor = greatest_common_divisor(accumulator.1, right);
+    let left_scale = right / divisor;
+    let right_scale = accumulator.1 / divisor;
+    let mut numerator = accumulator.0 * left_scale + left * right_scale;
+    let mut denominator = accumulator.1 * left_scale;
+    let divisor = greatest_common_divisor(numerator, denominator);
+    numerator /= divisor;
+    denominator /= divisor;
+    *accumulator = (numerator, denominator);
+}
+
+fn format_exact_fraction(numerator: i128, denominator: i128) -> Result<String, String> {
+    let rounded = numerator
+        .checked_mul(200)
+        .and_then(|value| value.checked_add(denominator))
+        .ok_or("Scaled ingredient quantity is too large.")?;
+    let doubled_denominator = denominator
+        .checked_mul(2)
+        .ok_or("Scaled ingredient quantity is too large.")?;
+    let rounded = rounded / doubled_denominator;
+    let whole = rounded / 100;
+    let fraction = rounded % 100;
+    if fraction == 0 {
+        Ok(whole.to_string())
+    } else if fraction % 10 == 0 {
+        Ok(format!("{whole}.{}", fraction / 10))
+    } else {
+        Ok(format!("{whole}.{fraction:02}"))
+    }
+}
+
+fn build_shopping_list(
+    connection: &Connection,
+    meal_services: &[MealService],
+) -> Result<ShoppingList, String> {
+    let mut services = Vec::new();
+    let mut event_entries: Vec<(Ingredient, Option<String>, Option<String>, Option<IngredientUnit>)> = Vec::new();
+
+    for service in meal_services {
+        let mut service_entries = Vec::new();
+        for course in &service.courses {
+            for entry in &course.entries {
+                let recipe_yield: i64 = connection.query_row(
+                    "SELECT recipe_yield FROM recipes WHERE id = ?1",
+                    [entry.recipe_id],
+                    |row| row.get(0),
+                ).map_err(|error| error.to_string())?;
+                for line in RecipeStore::load_ingredient_lines(connection, entry.recipe_id)? {
+                    if let Some(quantity) = line.quantity {
+                        let (numerator, denominator) =
+                            exact_scaled_fraction(&quantity, recipe_yield, entry.effective_guest_count)?;
+                        let unit = line.unit.unwrap();
+                        let item = (
+                            line.ingredient,
+                            Some(format!("{numerator}/{denominator}")),
+                            None,
+                            Some(unit),
+                        );
+                        service_entries.push(item.clone());
+                        event_entries.push(item);
+                    } else if let Some(text) = line.qualitative_amount {
+                        let item = (
+                            line.ingredient,
+                            None,
+                            Some(text),
+                            None,
+                        );
+                        service_entries.push(item.clone());
+                        event_entries.push(item);
+                    }
+                }
+            }
+        }
+        let converted = shopping_total_from_fraction_strings(&service_entries)?;
+        services.push(MealServiceShoppingList {
+            id: service.id,
+            name: service.name.clone(),
+            numeric_lines: converted.numeric_lines,
+            qualitative_lines: converted.qualitative_lines,
+        });
+    }
+
+    let event_total = shopping_total_from_fraction_strings(&event_entries)?;
+    Ok(ShoppingList { meal_services: services, event_total })
+}
+
+fn shopping_total_from_fraction_strings(
+    entries: &[(Ingredient, Option<String>, Option<String>, Option<IngredientUnit>)],
+) -> Result<ShoppingTotal, String> {
+    let mut numeric: Vec<NumericAccumulator> = Vec::new();
+    let mut qualitative: Vec<ShoppingLine> = Vec::new();
+
+    for (ingredient, quantity, qualitative_amount, unit) in entries {
+        if let Some(text) = qualitative_amount {
+            qualitative.push(ShoppingLine {
+                position: qualitative.len(),
+                ingredient: ingredient.clone(),
+                display_quantity: None,
+                qualitative_amount: Some(text.clone()),
+                unit: None,
+            });
+            continue;
+        }
+        let (Some(quantity), Some(unit)) = (quantity, unit) else { continue };
+        let (numerator, denominator) = quantity
+            .split_once('/')
+            .ok_or("Invalid shopping fraction.")?;
+        let numerator = numerator.parse::<i128>().map_err(|_| "Invalid shopping fraction.")?;
+        let denominator = denominator.parse::<i128>().map_err(|_| "Invalid shopping fraction.")?;
+        let (key, normalized_unit, base_numerator) = match unit.kind {
+            IngredientUnitKind::Mass => {
+                let base = if unit.value == "kg" { numerator * 1000 } else { numerator };
+                (
+                    format!("mass:{}", ingredient.id),
+                    IngredientUnit { kind: unit.kind, value: if unit.value == "kg" { "kg".into() } else { "g".into() } },
+                    base,
+                )
+            }
+            IngredientUnitKind::Volume => {
+                let base = if unit.value == "l" { numerator * 1000 } else { numerator };
+                (
+                    format!("volume:{}", ingredient.id),
+                    IngredientUnit { kind: unit.kind, value: if unit.value == "l" { "l".into() } else { "ml".into() } },
+                    base,
+                )
+            }
+            IngredientUnitKind::BuiltInCount => (
+                format!("count:builtin:{}:{}", unit.value, ingredient.id),
+                unit.clone(),
+                numerator,
+            ),
+            IngredientUnitKind::CustomCount => (
+                format!("count:custom:{}:{}", normalize_label(&unit.value), ingredient.id),
+                IngredientUnit { kind: unit.kind, value: unit.value.trim().to_owned() },
+                numerator,
+            ),
+        };
+        if let Some(accumulator) = numeric.iter_mut().find(|item| item.key == key) {
+            let mut sum = (accumulator.numerator, accumulator.denominator);
+            add_fraction(&mut sum, base_numerator, denominator);
+            accumulator.numerator = sum.0;
+            accumulator.denominator = sum.1;
+        } else {
+            numeric.push(NumericAccumulator {
+                key,
+                ingredient: ingredient.clone(),
+                unit: normalized_unit,
+                numerator: base_numerator,
+                denominator,
+            });
+        }
+    }
+
+    let mut numeric_lines = Vec::new();
+    for accumulator in numeric {
+        let (display_quantity, unit) = match accumulator.unit.kind {
+            IngredientUnitKind::Mass => {
+                let mass_threshold = accumulator
+                    .denominator
+                    .checked_mul(1000)
+                    .ok_or("Scaled ingredient quantity is too large.")?;
+                if accumulator.numerator >= mass_threshold {
+                    let kg_denominator = accumulator
+                        .denominator
+                        .checked_mul(1000)
+                        .ok_or("Scaled ingredient quantity is too large.")?;
+                    (
+                        Some(format_exact_fraction(accumulator.numerator, kg_denominator)?),
+                        Some(IngredientUnit { kind: accumulator.unit.kind, value: "kg".into() }),
+                    )
+                } else {
+                    (
+                        Some(format_exact_fraction(accumulator.numerator, accumulator.denominator)?),
+                        Some(IngredientUnit { kind: accumulator.unit.kind, value: "g".into() }),
+                    )
+                }
+            }
+            IngredientUnitKind::Volume => {
+                let volume_threshold = accumulator
+                    .denominator
+                    .checked_mul(1000)
+                    .ok_or("Scaled ingredient quantity is too large.")?;
+                if accumulator.numerator >= volume_threshold {
+                    let litre_denominator = accumulator
+                        .denominator
+                        .checked_mul(1000)
+                        .ok_or("Scaled ingredient quantity is too large.")?;
+                    (
+                        Some(format_exact_fraction(accumulator.numerator, litre_denominator)?),
+                        Some(IngredientUnit { kind: accumulator.unit.kind, value: "l".into() }),
+                    )
+                } else {
+                    (
+                        Some(format_exact_fraction(accumulator.numerator, accumulator.denominator)?),
+                        Some(IngredientUnit { kind: accumulator.unit.kind, value: "ml".into() }),
+                    )
+                }
+            }
+            _ => (
+                Some(format_exact_fraction(accumulator.numerator, accumulator.denominator)?),
+                Some(accumulator.unit),
+            ),
+        };
+        numeric_lines.push(ShoppingLine {
+            position: numeric_lines.len(),
+            ingredient: accumulator.ingredient,
+            display_quantity,
+            qualitative_amount: None,
+            unit,
+        });
+    }
+    Ok(ShoppingTotal { numeric_lines, qualitative_lines: qualitative })
 }
 
 fn scale_quantity_for_display(
@@ -1411,6 +1714,108 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shopping_lists_aggregate_per_service_and_event_totals() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create flour");
+        let salt = recipe_store
+            .create_ingredient("Salt")
+            .expect("create salt");
+        let recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Bread".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![
+                    RecipeIngredientLineInput {
+                        ingredient_id: flour.id,
+                        quantity: Some("500".into()),
+                        qualitative_amount: None,
+                        unit: Some(IngredientUnit {
+                            kind: IngredientUnitKind::Mass,
+                            value: "g".into(),
+                        }),
+                    },
+                    RecipeIngredientLineInput {
+                        ingredient_id: salt.id,
+                        quantity: None,
+                        qualitative_amount: Some("to taste".into()),
+                        unit: None,
+                    },
+                ],
+            })
+            .expect("save complete Recipe");
+
+        let saved = event_store
+            .save(EventInput {
+                id: None,
+                name: "Dinner".into(),
+                guest_count: 8,
+                meal_services: vec![
+                    MealServiceInput {
+                        id: None,
+                        name: "Lunch".into(),
+                        date_time: None,
+                        guest_count: None,
+                        position: 0,
+                        courses: vec![CourseInput {
+                            id: None,
+                            name: "Main".into(),
+                            guest_count: None,
+                            position: 0,
+                            entries: vec![EventRecipeEntryInput {
+                                id: None,
+                                recipe_id: recipe.id,
+                                guest_count: None,
+                                position: 0,
+                            }],
+                        }],
+                    },
+                    MealServiceInput {
+                        id: None,
+                        name: "Dinner".into(),
+                        date_time: None,
+                        guest_count: None,
+                        position: 1,
+                        courses: vec![CourseInput {
+                            id: None,
+                            name: "Main".into(),
+                            guest_count: None,
+                            position: 0,
+                            entries: vec![EventRecipeEntryInput {
+                                id: None,
+                                recipe_id: recipe.id,
+                                guest_count: None,
+                                position: 0,
+                            }],
+                        }],
+                    },
+                ],
+            })
+            .expect("save Event");
+
+        assert_eq!(saved.shopping_list.meal_services.len(), 2);
+        assert_eq!(saved.shopping_list.meal_services[0].numeric_lines[0].display_quantity, Some("1".into()));
+        assert_eq!(saved.shopping_list.meal_services[0].numeric_lines[0].unit.as_ref().unwrap().value, "kg");
+        assert_eq!(saved.shopping_list.meal_services[0].qualitative_lines[0].qualitative_amount, Some("to taste".into()));
+        assert_eq!(saved.shopping_list.event_total.numeric_lines[0].display_quantity, Some("2".into()));
+        assert_eq!(saved.shopping_list.event_total.numeric_lines[0].unit.as_ref().unwrap().value, "kg");
+        assert_eq!(saved.shopping_list.event_total.qualitative_lines.len(), 2);
+    }
 
     #[test]
     fn events_persist_meal_services_and_courses_with_guest_count_inheritance() {

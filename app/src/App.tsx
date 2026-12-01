@@ -100,11 +100,35 @@ type ScaledIngredientLine = {
   unit: IngredientUnit | null
 }
 
+type ShoppingLine = {
+  position: number
+  ingredient: Ingredient
+  displayQuantity: string | null
+  qualitativeAmount: string | null
+  unit: IngredientUnit | null
+}
+
+type ShoppingTotal = {
+  numericLines: ShoppingLine[]
+  qualitativeLines: ShoppingLine[]
+}
+
+type ShoppingList = {
+  mealServices: Array<{
+    id: number
+    name: string
+    numericLines: ShoppingLine[]
+    qualitativeLines: ShoppingLine[]
+  }>
+  eventTotal: ShoppingTotal
+}
+
 type EventPlan = {
   id: number
   name: string
   guestCount: number
   dateRange: { start: string; end: string } | null
+  shoppingList: ShoppingList
   mealServices: Array<{
     id: number
     name: string
@@ -230,6 +254,8 @@ const copy = {
     recipeEntries: 'Recipe entries',
     recipeEntryGuestCount: 'Recipe-entry guest count',
     scaledIngredients: 'Scaled ingredients',
+    shoppingList: 'Shopping list',
+    combinedEventTotal: 'Combined Event total',
     noEligibleRecipes: 'Complete a Recipe before adding it to an Event.',
     saveEvent: 'Save Event',
     deleteEvent: 'Delete Event',
@@ -338,6 +364,8 @@ const copy = {
     recipeEntries: 'Entrées de recette',
     recipeEntryGuestCount: 'Invités de la recette',
     scaledIngredients: 'Ingrédients ajustés',
+    shoppingList: 'Liste de courses',
+    combinedEventTotal: 'Total combiné de l’événement',
     noEligibleRecipes: 'Complétez une recette avant de l’ajouter à un événement.',
     saveEvent: 'Enregistrer l’événement',
     deleteEvent: 'Supprimer l’événement',
@@ -1046,6 +1074,54 @@ function App() {
                             ))}
                           </div>
                         ))}
+                        {event.shoppingList && (
+                          <section className="shopping-list" aria-label={text.shoppingList}>
+                            <h2>{text.shoppingList}</h2>
+                            {event.shoppingList.mealServices.map((service) => (
+                              <section
+                                key={service.id}
+                                className="shopping-service-total"
+                                aria-label={`${text.shoppingList}: ${service.name}`}
+                              >
+                                <h3>{text.shoppingList}: {service.name}</h3>
+                                <ul>
+                                  {service.numericLines.map((line) => (
+                                    <li key={`numeric-${line.position}-${line.ingredient.id}`}>
+                                      <span>{line.ingredient.name}</span>
+                                      <span>{formatShoppingAmount(line, language)}</span>
+                                    </li>
+                                  ))}
+                                  {service.qualitativeLines.map((line) => (
+                                    <li key={`qualitative-${line.position}-${line.ingredient.id}`}>
+                                      <span>{line.ingredient.name}</span>
+                                      <span>{line.qualitativeAmount}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </section>
+                            ))}
+                            <section
+                              className="shopping-event-total"
+                              aria-label={`${text.shoppingList}: ${text.combinedEventTotal}`}
+                            >
+                              <h3>{text.combinedEventTotal}</h3>
+                              <ul>
+                                {event.shoppingList.eventTotal.numericLines.map((line) => (
+                                  <li key={`event-numeric-${line.position}-${line.ingredient.id}`}>
+                                    <span>{line.ingredient.name}</span>
+                                    <span>{formatShoppingAmount(line, language)}</span>
+                                  </li>
+                                ))}
+                                {event.shoppingList.eventTotal.qualitativeLines.map((line) => (
+                                  <li key={`event-qualitative-${line.position}-${line.ingredient.id}`}>
+                                    <span>{line.ingredient.name}</span>
+                                    <span>{line.qualitativeAmount}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </section>
+                          </section>
+                        )}
                         <button type="button" className="button button-secondary" onClick={() => handleDeleteEvent(event.id)}>
                           {text.deleteEvent}
                         </button>
@@ -1414,6 +1490,12 @@ function formatIngredientAmount(line: RecipeIngredientLine, language: Language):
 }
 
 function formatScaledAmount(line: ScaledIngredientLine, language: Language): string {
+  if (line.qualitativeAmount) return line.qualitativeAmount
+  if (!line.displayQuantity || !line.unit) return ''
+  return `${localizeDecimal(line.displayQuantity, language)} ${ingredientUnitLabel(line.unit, language)}`
+}
+
+function formatShoppingAmount(line: ShoppingLine, language: Language): string {
   if (line.qualitativeAmount) return line.qualitativeAmount
   if (!line.displayQuantity || !line.unit) return ''
   return `${localizeDecimal(line.displayQuantity, language)} ${ingredientUnitLabel(line.unit, language)}`
