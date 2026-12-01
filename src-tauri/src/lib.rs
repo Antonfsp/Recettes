@@ -2,6 +2,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{Manager, State};
+use printpdf::*;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1678,9 +1679,192 @@ fn delete_event(id: i64, store: State<'_, EventStore>) -> Result<(), String> {
     store.delete(id)
 }
 
+fn pdf_unit_label(unit: &IngredientUnit, language: &str) -> String {
+    match unit.kind {
+        IngredientUnitKind::BuiltInCount => match unit.value.as_str() {
+            "piece" => if language == "fr" { "pièce" } else { "piece" }.into(),
+            "clove" => if language == "fr" { "gousse" } else { "clove" }.into(),
+            "can" => if language == "fr" { "boîte" } else { "can" }.into(),
+            "bunch" => if language == "fr" { "botte" } else { "bunch" }.into(),
+            "slice" => if language == "fr" { "tranche" } else { "slice" }.into(),
+            "leaf" => if language == "fr" { "feuille" } else { "leaf" }.into(),
+            "sprig" => if language == "fr" { "brin" } else { "sprig" }.into(),
+            _ => unit.value.clone(),
+        },
+        IngredientUnitKind::CustomCount => unit.value.clone(),
+        _ => unit.value.clone(),
+    }
+}
+
+fn pdf_decimal(quantity: &str, language: &str) -> String {
+    let (integer, fraction) = quantity.split_once('.').unwrap_or((quantity, ""));
+    let Ok(mut numerator) = integer.parse::<i128>() else {
+        return quantity.to_string();
+    };
+    let mut denominator: i128 = 1;
+    for digit in fraction.chars() {
+        let Ok(digit) = digit.to_digit(10).ok_or("invalid").map(i128::from) else {
+            return quantity.to_string();
+        };
+        let Some(next_numerator) = numerator.checked_mul(10).and_then(|value| value.checked_add(digit)) else {
+            return quantity.to_string();
+        };
+        let Some(next_denominator) = denominator.checked_mul(10) else {
+            return quantity.to_string();
+        };
+        numerator = next_numerator;
+        denominator = next_denominator;
+    }
+    let Some(rounded) = numerator.checked_mul(200)
+        .and_then(|value| value.checked_add(denominator))
+        .and_then(|value| denominator.checked_mul(2).map(|double| value / double))
+    else {
+        return quantity.to_string();
+    };
+    let whole = rounded / 100;
+    let remainder = rounded % 100;
+    let decimal = if remainder == 0 {
+        whole.to_string()
+    } else if remainder % 10 == 0 {
+        format!("{whole}.{}", remainder / 10)
+    } else {
+        format!("{whole}.{remainder:02}")
+    };
+    if language == "fr" { decimal.replace('.', ",") } else { decimal }
+}
+
+#[tauri::command]
+fn export_recipe_pdf(
+    recipe_id: i64,
+    language: String,
+    output_path: String,
+    store: State<'_, RecipeStore>,
+) -> Result<(), String> {
+    let connection = store.connection()
+        .map_err(|error| error.to_string())?;
+
+    export_recipe_pdf_to_connection(&connection, recipe_id, &language, &output_path)
+}
+
+fn export_recipe_pdf_to_connection(
+    connection: &Connection,
+    recipe_id: i64,
+    language: &str,
+    output_path: &str,
+) -> Result<(), String> {
+    let (title, description, recipe_yield): (String, Option<String>, Option<i64>) =
+        connection.query_row(
+            "SELECT title, description, recipe_yield FROM recipes WHERE id = ?1",
+            [recipe_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(|error| error.to_string())?;
+    let yield_count = recipe_yield.ok_or("This Recipe is incomplete.")?;
+    let lines = RecipeStore::load_ingredient_lines(connection, recipe_id)?;
+    if yield_count <= 0 || lines.is_empty() {
+        return Err("This Recipe is incomplete.".into());
+    }
+    let mut steps = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT text FROM recipe_steps WHERE recipe_id = ?1 ORDER BY position",
+    ).map_err(|error| error.to_string())?;
+    for row in statement.query_map([recipe_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())? {
+        steps.push(row.map_err(|error| error.to_string())?);
+    }
+
+    let french = language == "fr";
+    let title_label = if french { "Recette" } else { "Recipe" };
+    let yield_label = if french { "Rendement" } else { "Yield" };
+    let ingredients_label = if french { "Ingrédients" } else { "Ingredients" };
+    let preparation_label = if french { "Préparation" } else { "Preparation" };
+    let servings_label = if french { "parts" } else { "servings" };
+    let mut text_lines = vec![
+        title_label.to_string(),
+        title.clone(),
+    ];
+    if let Some(description) = description {
+        text_lines.push(if french { "Description".into() } else { "Description".into() });
+        text_lines.push(description);
+    }
+    text_lines.push(format!("{yield_label}: {yield_count} {servings_label}"));
+    text_lines.push(ingredients_label.to_string());
+    for line in &lines {
+        let amount = if let Some(qualitative) = &line.qualitative_amount {
+            qualitative.clone()
+        } else if let Some(quantity) = &line.quantity {
+            if let Some(unit) = &line.unit {
+                format!("{} {}", pdf_decimal(quantity, language), pdf_unit_label(unit, language))
+            } else {
+                pdf_decimal(quantity, language)
+            }
+        } else {
+            String::new()
+        };
+        let text = if amount.is_empty() {
+            line.ingredient.name.clone()
+        } else {
+            format!("{}: {}", line.ingredient.name, amount)
+        };
+        text_lines.push(text);
+    }
+    if !steps.is_empty() {
+        text_lines.push(preparation_label.to_string());
+        for (index, step) in steps.iter().enumerate() {
+            text_lines.push(format!("{}. {}", index + 1, step));
+        }
+    }
+
+    const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
+    let font = ParsedFont::from_bytes(FONT_BYTES, 0, &mut Vec::new())
+        .ok_or("The PDF font could not be loaded.")?;
+    let mut document = PdfDocument::new(title_label);
+    let font_id = document.add_font(&font);
+
+    let mut wrapped_lines = Vec::new();
+    for text in text_lines {
+        let chars = text.chars().collect::<Vec<_>>();
+        for chunk in chars.chunks(90) {
+            wrapped_lines.push(chunk.iter().collect::<String>());
+        }
+    }
+
+    let mut pages = Vec::new();
+    for page_lines in wrapped_lines.chunks(38) {
+        let mut ops = vec![
+            Op::StartTextSection,
+            Op::SetTextCursor {
+                pos: Point::new(Mm(15.0), Mm(280.0)),
+            },
+            Op::SetFont {
+                font: PdfFontHandle::External(font_id.clone()),
+                size: Pt(10.0),
+            },
+            Op::SetLineHeight { lh: Pt(12.0) },
+        ];
+        for (index, line) in page_lines.iter().enumerate() {
+            ops.push(Op::ShowText {
+                items: vec![TextItem::Text(line.clone())],
+            });
+            if index + 1 < page_lines.len() {
+                ops.push(Op::AddLineBreak);
+            }
+        }
+        ops.push(Op::EndTextSection);
+        pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));
+    }
+    if pages.is_empty() {
+        pages.push(PdfPage::new(Mm(210.0), Mm(297.0), vec![Op::EndTextSection]));
+    }
+    let pdf_bytes = document
+        .with_pages(pages)
+        .save(&PdfSaveOptions::default(), &mut Vec::new());
+    std::fs::write(output_path, pdf_bytes).map_err(|error| error.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let database_path = data_dir.join("settings.sqlite");
@@ -1705,7 +1889,8 @@ pub fn run() {
             rename_ingredient,
             list_events,
             save_event,
-            delete_event
+            delete_event,
+            export_recipe_pdf
         ])
         .run(tauri::generate_context!())
         .expect("error while running Recettes");
@@ -1714,6 +1899,69 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_complete_recipe_pdf_at_base_yield_with_order_and_localized_labels() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+
+        let flour = recipe_store.create_ingredient("Flour").expect("create Flour");
+        let salt = recipe_store.create_ingredient("Salt").expect("create Salt");
+        let recipe = recipe_store.save(RecipeInput {
+            id: None,
+            title: "Pain français".into(),
+            description: Some("Une miche quotidienne".into()),
+            recipe_yield: Some(4),
+            prep_time_minutes: None,
+            cook_time_minutes: None,
+            steps: vec!["Mix ingredients".into(), "Bake for 30 minutes".into()],
+            tags: vec![],
+            ingredient_lines: vec![
+                RecipeIngredientLineInput {
+                    ingredient_id: flour.id,
+                    quantity: Some("500".into()),
+                    qualitative_amount: None,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::Mass,
+                        value: "g".into(),
+                    }),
+                },
+                RecipeIngredientLineInput {
+                    ingredient_id: salt.id,
+                    quantity: None,
+                    qualitative_amount: Some("to taste".into()),
+                    unit: None,
+                },
+            ],
+        }).expect("save complete Recipe");
+
+        let output_path = temporary_directory.path().join("recipe.pdf");
+        let connection = recipe_store.connection().expect("open test database");
+        export_recipe_pdf_to_connection(
+            &connection,
+            recipe.id,
+            "fr",
+            output_path.to_string_lossy().as_ref(),
+        ).expect("export PDF");
+
+        let pdf = std::fs::read(output_path).expect("read PDF");
+        assert!(pdf.starts_with(b"%PDF-"));
+        let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
+            .expect("parse exported PDF");
+        let pdf_text = parsed.extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(pdf_text.contains("Ingr"));
+        assert!(pdf_text.contains("Pain français"));
+        assert!(pdf_text.contains("Une miche quotidienne"));
+        assert!(pdf_text.contains("4 parts"));
+        assert!(pdf_text.find("Flour").unwrap() < pdf_text.find("Salt").unwrap());
+        assert!(pdf_text.find("Mix ingredients").unwrap() < pdf_text.find("Bake for 30 minutes").unwrap());
+    }
 
     #[test]
     fn shopping_lists_aggregate_per_service_and_event_totals() {

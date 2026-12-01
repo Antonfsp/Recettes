@@ -1,5 +1,6 @@
 import { type FormEvent, useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { save } from '@tauri-apps/plugin-dialog'
 import './App.css'
 
 type Language = 'en' | 'fr'
@@ -195,6 +196,7 @@ const copy = {
     preparationSteps: 'Preparation steps (one per line)',
     tags: 'Tags (comma-separated)',
     saveRecipe: 'Save recipe',
+    exportPdf: 'Export PDF',
     cancel: 'Cancel',
     incomplete: 'Incomplete',
     complete: 'Complete',
@@ -305,6 +307,7 @@ const copy = {
     preparationSteps: 'Étapes de préparation (une par ligne)',
     tags: 'Mots-clés (séparés par des virgules)',
     saveRecipe: 'Enregistrer la recette',
+    exportPdf: 'Exporter en PDF',
     cancel: 'Annuler',
     incomplete: 'Incomplète',
     complete: 'Complète',
@@ -831,6 +834,19 @@ function App() {
                 onSearchChange={setRecipeSearch}
                 onAdd={() => openRecipeForm()}
                 onEdit={openRecipeForm}
+                onExport={async (recipe) => {
+                  const outputPath = await save({
+                    defaultPath: `${recipe.title}.pdf`,
+                    filters: [{ name: 'PDF', extensions: ['pdf'] }],
+                  })
+                  if (outputPath) {
+                    await invoke('export_recipe_pdf', {
+                      recipeId: recipe.id,
+                      language,
+                      outputPath,
+                    })
+                  }
+                }}
               />
             )}
           </section>
@@ -1509,6 +1525,7 @@ function RecipeList({
   onSearchChange,
   onAdd,
   onEdit,
+  onExport,
 }: {
   recipes: Recipe[]
   search: string
@@ -1517,6 +1534,7 @@ function RecipeList({
   onSearchChange: (value: string) => void
   onAdd: () => void
   onEdit: (recipe?: Recipe) => void
+  onExport: (recipe: Recipe) => void
 }) {
   return (
     <div className="recipe-library">
@@ -1550,6 +1568,11 @@ function RecipeList({
                 <button type="button" className="button button-secondary" onClick={() => onEdit(recipe)}>
                   {text.editRecipe}
                 </button>
+                {recipe.isComplete && (
+                  <button type="button" className="button button-secondary" onClick={() => onExport(recipe)}>
+                    {text.exportPdf}
+                  </button>
+                )}
               </div>
               {recipe.description && <p className="recipe-description">{recipe.description}</p>}
               {(recipe.yield !== null || recipe.prepTimeMinutes !== null || recipe.cookTimeMinutes !== null) && (

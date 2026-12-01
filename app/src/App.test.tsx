@@ -11,6 +11,9 @@ import { invoke } from '@tauri-apps/api/core'
 import App from './App'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  save: vi.fn(async () => '/tmp/recipe.pdf'),
+}))
 
 type Settings = {
   languagePreference: string
@@ -591,6 +594,10 @@ function installTauriSettingsBridge() {
       return { id, name: name.trim() }
     }
 
+    if (command === 'export_recipe_pdf') {
+      return undefined
+    }
+
     throw new Error(`Unexpected Tauri command: ${command}`)
   }) as typeof invoke)
 }
@@ -636,6 +643,36 @@ describe('first-run experience', () => {
   })
 
   describe('recipe library', () => {
+    it('offers PDF export only for a complete Recipe and invokes it with the selected language', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`
+        INSERT INTO recipes (id, title, recipe_yield) VALUES
+          (1, 'Complete bread', 4),
+          (2, 'Incomplete soup', NULL);
+        INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+        INSERT INTO recipe_ingredient_lines
+          (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+          VALUES (1, 0, 1, '500', 'mass', 'g');
+      `)
+
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+
+      const completeCard = screen.getByRole('heading', { name: 'Complete bread' }).closest('article')!
+      const incompleteCard = screen.getByRole('heading', { name: 'Incomplete soup' }).closest('article')!
+      expect(within(completeCard).getByRole('button', { name: 'Export PDF' })).toBeVisible()
+      expect(within(incompleteCard).queryByRole('button', { name: 'Export PDF' })).not.toBeInTheDocument()
+
+      await user.click(within(completeCard).getByRole('button', { name: 'Export PDF' }))
+
+      expect(invoke).toHaveBeenCalledWith('export_recipe_pdf', {
+        recipeId: 1,
+        language: 'en',
+        outputPath: '/tmp/recipe.pdf',
+      })
+    })
+
     it('saves a title-only Recipe as incomplete and keeps it after reopening the app', async () => {
       const user = userEvent.setup()
       const renderApp = () => render(<App />)
