@@ -23,10 +23,9 @@ Updates are manual: download and install a newer release when one is published.
 
 ## Development
 
-The current implementation is the Tauri/React app shell: it opens on the Recipe
-library, provides English/French first-run guidance and Recipes/Events
-navigation, and persists language and appearance preferences in local SQLite.
-Recipe and Event creation flows are subsequent milestones.
+The application provides a Tauri/React shell with Recipe and Event creation,
+archiving, PDF export, local SQLite persistence, and manual library backup and
+restore.
 
 Install the prerequisites for [Tauri on Linux](https://v2.tauri.app/start/prerequisites/),
 then run:
@@ -58,6 +57,6 @@ npm --prefix app run build
 
 ## Current status
 
-The application is being developed in small milestones based on the product
-specification. The current UI-to-Tauri settings contract is covered by
-integration tests using temporary SQLite databases.
+The implementation is covered by Rust domain tests and frontend integration
+tests. The first Linux release is available from the public GitHub Releases
+page.
