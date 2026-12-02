@@ -1,4 +1,4 @@
-import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react'
+import { Fragment, type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import './App.css'
@@ -232,6 +232,7 @@ const copy = {
     updateIngredientLine: 'Update ingredient line',
     ingredientLines: 'Recipe ingredient lines',
     chooseIngredient: 'Choose an ingredient',
+    noIngredientSearchResults: 'No ingredients match your search.',
     amountType: 'Amount type',
     numericAmount: 'Numeric',
     qualitative: 'Qualitative',
@@ -378,6 +379,7 @@ const copy = {
     updateIngredientLine: 'Enregistrer la ligne',
     ingredientLines: 'Ingrédients de la recette',
     chooseIngredient: 'Choisir un ingrédient',
+    noIngredientSearchResults: 'Aucun ingrédient ne correspond à votre recherche.',
     amountType: 'Type de quantité',
     numericAmount: 'Numérique',
     qualitative: 'Qualitative',
@@ -1858,8 +1860,38 @@ const countUnitLabels: Record<Language, Record<string, string>> = {
   },
 }
 
-function ingredientUnitLabel(unit: IngredientUnit, language: Language): string {
-  if (unit.kind === 'builtInCount') return countUnitLabels[language][unit.value] ?? unit.value
+const countUnitPluralLabels: Record<Language, Record<string, string>> = {
+  en: {
+    piece: 'pieces',
+    clove: 'cloves',
+    can: 'cans',
+    bunch: 'bunches',
+    slice: 'slices',
+    leaf: 'leaves',
+    sprig: 'sprigs',
+  },
+  fr: {
+    piece: 'pièces',
+    clove: 'gousses',
+    can: 'boîtes',
+    bunch: 'bottes',
+    slice: 'tranches',
+    leaf: 'feuilles',
+    sprig: 'brins',
+  },
+}
+
+function isSingularQuantity(quantity: string | null): boolean {
+  if (quantity === null || quantity.trim() === '') return false
+  const value = Number(quantity)
+  return Number.isFinite(value) && value === 1
+}
+
+function ingredientUnitLabel(unit: IngredientUnit, language: Language, quantity: string | null = null): string {
+  if (unit.kind === 'builtInCount') {
+    const labels = isSingularQuantity(quantity) ? countUnitLabels[language] : countUnitPluralLabels[language]
+    return labels[unit.value] ?? unit.value
+  }
   return unit.value
 }
 
@@ -1884,7 +1916,7 @@ function parseGuestCount(value: string): number | null {
 function formatIngredientAmount(line: RecipeIngredientLine, language: Language): string {
   if (line.qualitativeAmount) return line.qualitativeAmount
   if (!line.quantity || !line.unit) return ''
-  return `${localizeDecimal(line.quantity, language)} ${ingredientUnitLabel(line.unit, language)}`
+  return `${localizeDecimal(line.quantity, language)} ${ingredientUnitLabel(line.unit, language, line.quantity)}`
 }
 
 function RecipeList({
@@ -2407,6 +2439,143 @@ function RemoveRecipeButton({ label, onClick }: { label: string; onClick: () => 
   )
 }
 
+type SelectMenuOption = {
+  value: string
+  label: string
+  group?: string
+}
+
+function SelectMenu({
+  id,
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  id: string
+  label: string
+  value: string
+  options: SelectMenuOption[]
+  onChange: (value: string) => void
+}) {
+  const [isOpen, setIsOpen] = useState(false)
+  const [activeIndex, setActiveIndex] = useState(-1)
+  const selectedIndex = options.findIndex((option) => option.value === value)
+  const selected = selectedIndex >= 0 ? options[selectedIndex] : undefined
+  const listId = `${id}-options`
+  const optionId = (index: number) => `${listId}-${index}`
+
+  function commit(index: number) {
+    const option = options[index]
+    if (!option) return
+    onChange(option.value)
+    setIsOpen(false)
+    setActiveIndex(-1)
+  }
+
+  function moveActive(offset: 1 | -1) {
+    setIsOpen(true)
+    setActiveIndex((current) => {
+      if (options.length === 0) return -1
+      if (current < 0) return offset === 1 ? 0 : options.length - 1
+      return (current + offset + options.length) % options.length
+    })
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      moveActive(1)
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      moveActive(-1)
+    } else if (event.key === 'Home' && isOpen) {
+      event.preventDefault()
+      setActiveIndex(0)
+    } else if (event.key === 'End' && isOpen) {
+      event.preventDefault()
+      setActiveIndex(options.length - 1)
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      if (isOpen) {
+        commit(activeIndex >= 0 ? activeIndex : selectedIndex)
+      } else {
+        setIsOpen(true)
+        setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0)
+      }
+    } else if (event.key === 'Escape') {
+      setIsOpen(false)
+      setActiveIndex(-1)
+    }
+  }
+
+  return (
+    <div
+      className="select-menu"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setIsOpen(false)
+          setActiveIndex(-1)
+        }
+      }}
+    >
+      <span className="select-menu-label" id={`${id}-label`}>{label}</span>
+      <button
+        type="button"
+        id={id}
+        role="combobox"
+        aria-labelledby={`${id}-label`}
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        aria-controls={listId}
+        aria-activedescendant={isOpen && activeIndex >= 0 ? optionId(activeIndex) : undefined}
+        className="select-menu-trigger"
+        onClick={() => {
+          setIsOpen((current) => !current)
+          setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0)
+        }}
+        onKeyDown={handleKeyDown}
+      >
+        <span>{selected?.label ?? ''}</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
+      {isOpen && (
+        <ul
+          id={listId}
+          className="event-recipe-options select-menu-options"
+          role="listbox"
+          aria-labelledby={`${id}-label`}
+        >
+          {options.map((option, index) => {
+            const previousGroup = index > 0 ? options[index - 1].group : undefined
+            const showGroup = option.group !== undefined && option.group !== previousGroup
+            return (
+              <Fragment key={option.value}>
+                {showGroup && (
+                  <li className="select-menu-group" role="presentation">{option.group}</li>
+                )}
+                <li
+                  id={optionId(index)}
+                  role="option"
+                  aria-selected={option.value === value}
+                  className={index === activeIndex ? 'active' : undefined}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onMouseEnter={() => setActiveIndex(index)}
+                  onClick={() => commit(index)}
+                >
+                  {option.label}
+                </li>
+              </Fragment>
+            )
+          })}
+        </ul>
+      )}
+    </div>
+  )
+}
+
 function RecipeIngredientEditor({
   ingredients,
   lines,
@@ -2423,7 +2592,9 @@ function RecipeIngredientEditor({
   onCreateIngredient: (name: string) => Promise<Ingredient>
 }) {
   const [selectedIngredientId, setSelectedIngredientId] = useState('')
-  const [newIngredientName, setNewIngredientName] = useState('')
+  const [ingredientQuery, setIngredientQuery] = useState('')
+  const [isIngredientListOpen, setIsIngredientListOpen] = useState(false)
+  const [activeIngredientIndex, setActiveIngredientIndex] = useState(-1)
   const [amountType, setAmountType] = useState<'numeric' | 'qualitative'>('numeric')
   const [quantity, setQuantity] = useState('')
   const [qualitativeAmount, setQualitativeAmount] = useState('')
@@ -2432,16 +2603,76 @@ function RecipeIngredientEditor({
   const [editingLineIndex, setEditingLineIndex] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  const editingLine = editingLineIndex === null ? undefined : lines[editingLineIndex]
+  const archivedEditingIngredient = editingLine?.ingredientArchived
+    && !ingredients.some((ingredient) => ingredient.id === editingLine.ingredientId)
+    ? {
+        id: editingLine.ingredientId,
+        name: editingLine.ingredientName ?? '',
+        isArchived: true,
+      }
+    : null
+  const pickerIngredients = archivedEditingIngredient
+    ? [...ingredients, archivedEditingIngredient]
+    : ingredients
+  const selectedIngredient = pickerIngredients.find(
+    (ingredient) => ingredient.id === Number(selectedIngredientId),
+  )
+  const normalizedIngredientQuery = ingredientQuery.trim().toLocaleLowerCase(language)
+  const matchingIngredients = pickerIngredients.filter((ingredient) =>
+    ingredient.name.toLocaleLowerCase(language).includes(normalizedIngredientQuery),
+  )
+  const canCreateIngredient = !selectedIngredientId
+    && normalizedIngredientQuery.length > 0
+    && !pickerIngredients.some(
+      (ingredient) => ingredient.name.toLocaleLowerCase(language) === normalizedIngredientQuery,
+    )
+  const ingredientPickerId = 'recipe-ingredient-picker'
+  const ingredientListId = 'recipe-ingredient-options'
+
+  function chooseIngredient(ingredient: Ingredient) {
+    setSelectedIngredientId(String(ingredient.id))
+    setIngredientQuery(ingredient.name)
+    setIsIngredientListOpen(false)
+    setActiveIngredientIndex(-1)
+  }
+
+  function handleIngredientSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      setIsIngredientListOpen(true)
+      setActiveIngredientIndex((current) =>
+        Math.min(current < 0 ? 0 : current + 1, matchingIngredients.length - 1),
+      )
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      setIsIngredientListOpen(true)
+      setActiveIngredientIndex((current) =>
+        current < 0 ? matchingIngredients.length - 1 : Math.max(current - 1, 0),
+      )
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      if (isIngredientListOpen && matchingIngredients[activeIngredientIndex]) {
+        chooseIngredient(matchingIngredients[activeIngredientIndex])
+      }
+    } else if (event.key === 'Escape') {
+      setIsIngredientListOpen(false)
+    }
+  }
+
   async function createAndSelectIngredient() {
     setError(null)
-    if (!newIngredientName.trim()) {
+    const name = ingredientQuery.trim()
+    if (!name) {
       setError(text.ingredientNameRequired)
       return
     }
     try {
-      const ingredient = await onCreateIngredient(newIngredientName)
+      const ingredient = await onCreateIngredient(name)
       setSelectedIngredientId(ingredient.id.toString())
-      setNewIngredientName('')
+      setIngredientQuery(ingredient.name)
+      setIsIngredientListOpen(false)
+      setActiveIngredientIndex(-1)
     } catch {
       setError(text.saveIngredientError)
     }
@@ -2494,6 +2725,10 @@ function RecipeIngredientEditor({
       setQuantity('')
     }
     setError(null)
+    setSelectedIngredientId('')
+    setIngredientQuery('')
+    setIsIngredientListOpen(false)
+    setActiveIngredientIndex(-1)
   }
 
   function updateLines(line: RecipeIngredientLineInput) {
@@ -2517,6 +2752,9 @@ function RecipeIngredientEditor({
   function editLine(index: number, line: RecipeIngredientLineInput) {
     setEditingLineIndex(index)
     setSelectedIngredientId(line.ingredientId.toString())
+    setIngredientQuery('')
+    setIsIngredientListOpen(false)
+    setActiveIngredientIndex(-1)
     setAmountType(line.quantity === null ? 'qualitative' : 'numeric')
     setQuantity(line.quantity ?? '')
     setQualitativeAmount(line.qualitativeAmount ?? '')
@@ -2536,6 +2774,19 @@ function RecipeIngredientEditor({
     onLinesChange(nextLines)
     setEditingLineIndex(null)
   }
+
+  const unitOptions: SelectMenuOption[] = [
+    { value: 'mass:g', label: 'g', group: text.massUnits },
+    { value: 'mass:kg', label: 'kg', group: text.massUnits },
+    { value: 'volume:ml', label: 'ml', group: text.volumeUnits },
+    { value: 'volume:l', label: 'L', group: text.volumeUnits },
+    ...Object.keys(countUnitLabels.en).map((code) => ({
+      value: `builtInCount:${code}`,
+      label: countUnitLabels[language][code],
+      group: text.countUnits,
+    })),
+    { value: 'customCount', label: text.customCountUnit, group: text.countUnits },
+  ]
 
   return (
     <section className="ingredient-line-editor" aria-labelledby="ingredient-lines-heading">
@@ -2567,24 +2818,18 @@ function RecipeIngredientEditor({
                 >
                   {text.editIngredientLine}
                 </button>
-                <button
-                  type="button"
-                  className="button button-secondary"
-                  aria-label={`${text.moveUp} ${preview.ingredient.name}`}
+                <ReorderIconButton
+                  direction="up"
+                  label={`${text.moveUp} ${preview.ingredient.name}`}
                   disabled={index === 0}
                   onClick={() => moveLine(index, -1)}
-                >
-                  {text.moveUp}
-                </button>
-                <button
-                  type="button"
-                  className="button button-secondary"
-                  aria-label={`${text.moveDown} ${preview.ingredient.name}`}
+                />
+                <ReorderIconButton
+                  direction="down"
+                  label={`${text.moveDown} ${preview.ingredient.name}`}
                   disabled={index === lines.length - 1}
                   onClick={() => moveLine(index, 1)}
-                >
-                  {text.moveDown}
-                </button>
+                />
                 <button
                   type="button"
                   className="button button-secondary"
@@ -2602,48 +2847,85 @@ function RecipeIngredientEditor({
         })}
       </ol>
       <div className="ingredient-line-form">
-        <label>
-          <span>{text.chooseIngredient}</span>
-          <select
-            aria-label={text.chooseIngredient}
-            value={selectedIngredientId}
-            onChange={(event) => setSelectedIngredientId(event.target.value)}
-          >
-            <option value="">{text.chooseIngredient}</option>
-            {editingLineIndex !== null && lines[editingLineIndex]?.ingredientArchived && (
-              <option value={lines[editingLineIndex].ingredientId} disabled>
-                {lines[editingLineIndex].ingredientName} ({text.archived})
-              </option>
-            )}
-            {ingredients.map((ingredient) => (
-              <option key={ingredient.id} value={ingredient.id}>{ingredient.name}</option>
-            ))}
-          </select>
-        </label>
-        <div className="ingredient-inline-create">
-          <label>
-            <span>{text.newIngredientName}</span>
+        <div className="event-recipe-picker ingredient-picker">
+          <label htmlFor={ingredientPickerId}>{text.chooseIngredient}</label>
+          <div className="event-recipe-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="10.8" cy="10.8" r="6.3" />
+              <path d="m15.4 15.4 4.2 4.2" />
+            </svg>
             <input
-              aria-label={text.newIngredientName}
-              value={newIngredientName}
-              onChange={(event) => setNewIngredientName(event.target.value)}
+              id={ingredientPickerId}
+              type="search"
+              role="combobox"
+              aria-label={text.chooseIngredient}
+              aria-autocomplete="list"
+              aria-expanded={isIngredientListOpen && matchingIngredients.length > 0}
+              aria-controls={ingredientListId}
+              aria-activedescendant={
+                isIngredientListOpen && activeIngredientIndex >= 0 && matchingIngredients[activeIngredientIndex]
+                  ? `${ingredientListId}-${matchingIngredients[activeIngredientIndex].id}`
+                  : undefined
+              }
+              autoComplete="off"
+              value={selectedIngredient?.name ?? ingredientQuery}
+              onFocus={(event) => {
+                setIsIngredientListOpen(true)
+                if (selectedIngredientId) event.currentTarget.select()
+              }}
+              onBlur={() => setIsIngredientListOpen(false)}
+              onChange={(event) => {
+                setSelectedIngredientId('')
+                setIngredientQuery(event.target.value)
+                setActiveIngredientIndex(-1)
+                setIsIngredientListOpen(true)
+              }}
+              onKeyDown={handleIngredientSearchKeyDown}
             />
-          </label>
-          <button type="button" className="button button-secondary" onClick={createAndSelectIngredient}>
-            {text.createAndUse}
-          </button>
+          </div>
+          {isIngredientListOpen && matchingIngredients.length > 0 && (
+            <ul id={ingredientListId} className="event-recipe-options" role="listbox">
+              {matchingIngredients.map((ingredient, index) => (
+                <li
+                  id={`${ingredientListId}-${ingredient.id}`}
+                  key={ingredient.id}
+                  role="option"
+                  aria-selected={ingredient.id === Number(selectedIngredientId)}
+                  className={index === activeIngredientIndex ? 'active' : undefined}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onMouseEnter={() => setActiveIngredientIndex(index)}
+                  onClick={() => chooseIngredient(ingredient)}
+                >
+                  {ingredient.name}
+                  {ingredient.isArchived && ` (${text.archived})`}
+                </li>
+              ))}
+            </ul>
+          )}
+          {isIngredientListOpen && ingredientQuery.trim() && matchingIngredients.length === 0 && (
+            <p className="event-no-recipes" role="status">{text.noIngredientSearchResults}</p>
+          )}
+          {canCreateIngredient && (
+            <button
+              type="button"
+              className="button button-secondary ingredient-create-option"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={createAndSelectIngredient}
+            >
+              {text.createAndUse} “{ingredientQuery.trim()}”
+            </button>
+          )}
         </div>
-        <label>
-          <span>{text.amountType}</span>
-          <select
-            aria-label={text.amountType}
-            value={amountType}
-            onChange={(event) => setAmountType(event.target.value as 'numeric' | 'qualitative')}
-          >
-            <option value="numeric">{text.numericAmount}</option>
-            <option value="qualitative">{text.qualitative}</option>
-          </select>
-        </label>
+        <SelectMenu
+          id="ingredient-amount-type"
+          label={text.amountType}
+          value={amountType}
+          options={[
+            { value: 'numeric', label: text.numericAmount },
+            { value: 'qualitative', label: text.qualitative },
+          ]}
+          onChange={(value) => setAmountType(value as 'numeric' | 'qualitative')}
+        />
         {amountType === 'numeric' ? (
           <div className="ingredient-amount-fields">
             <label>
@@ -2655,31 +2937,13 @@ function RecipeIngredientEditor({
                 onChange={(event) => setQuantity(event.target.value)}
               />
             </label>
-            <label>
-              <span>{text.unit}</span>
-              <select
-                aria-label={text.unit}
-                value={unitSelection}
-                onChange={(event) => setUnitSelection(event.target.value)}
-              >
-                <optgroup label={text.massUnits}>
-                  <option value="mass:g">g</option>
-                  <option value="mass:kg">kg</option>
-                </optgroup>
-                <optgroup label={text.volumeUnits}>
-                  <option value="volume:ml">ml</option>
-                  <option value="volume:l">L</option>
-                </optgroup>
-                <optgroup label={text.countUnits}>
-                  {Object.entries(countUnitLabels.en).map(([code]) => (
-                    <option key={code} value={`builtInCount:${code}`}>
-                      {countUnitLabels[language][code]}
-                    </option>
-                  ))}
-                  <option value="customCount">{text.customCountUnit}</option>
-                </optgroup>
-              </select>
-            </label>
+            <SelectMenu
+              id="ingredient-unit"
+              label={text.unit}
+              value={unitSelection}
+              options={unitOptions}
+              onChange={setUnitSelection}
+            />
             {unitSelection === 'customCount' && (
               <label>
                 <span>{text.customCountUnit}</span>

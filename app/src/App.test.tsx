@@ -1056,15 +1056,18 @@ describe('first-run experience', () => {
       fireEvent.change(screen.getByRole('textbox', { name: 'Title' }), { target: { value: 'Bread' } })
       fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), { target: { value: '2' } })
 
-      fireEvent.change(screen.getByRole('textbox', { name: 'New ingredient name' }), { target: { value: 'Flour' } })
-      await user.click(screen.getByRole('button', { name: 'Create and use' }))
+      const ingredientSearch = screen.getByRole('combobox', { name: 'Choose an ingredient' })
+      await user.type(ingredientSearch, 'Flour')
+      await user.click(screen.getByRole('button', { name: /Create and use.*Flour/ }))
       fireEvent.change(screen.getByRole('textbox', { name: 'Quantity' }), { target: { value: '1.5' } })
-      await user.selectOptions(screen.getByRole('combobox', { name: 'Unit' }), 'mass:kg')
+      await user.click(screen.getByRole('combobox', { name: 'Unit' }))
+      await user.click(screen.getByRole('option', { name: 'kg' }))
       await user.click(screen.getByRole('button', { name: 'Add ingredient line' }))
 
-      fireEvent.change(screen.getByRole('textbox', { name: 'New ingredient name' }), { target: { value: 'Salt' } })
-      await user.click(screen.getByRole('button', { name: 'Create and use' }))
-      await user.selectOptions(screen.getByRole('combobox', { name: 'Amount type' }), 'qualitative')
+      await user.type(ingredientSearch, 'Salt')
+      await user.click(screen.getByRole('button', { name: /Create and use.*Salt/ }))
+      await user.click(screen.getByRole('combobox', { name: 'Amount type' }))
+      await user.click(screen.getByRole('option', { name: 'Qualitative' }))
       fireEvent.change(screen.getByRole('textbox', { name: 'Qualitative amount' }), { target: { value: 'to taste' } })
       await user.click(screen.getByRole('button', { name: 'Add ingredient line' }))
 
@@ -1159,6 +1162,39 @@ describe('first-run experience', () => {
         name: 'Ouvrir les détails de la recette: Garden soup',
       }))
       expect(within(await screen.findByRole('dialog')).getByText('1 feuille')).toBeVisible()
+    })
+
+    it('pluralizes built-in count units for the displayed quantity', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`
+        INSERT INTO ingredients (id, name) VALUES (1, 'Basil'), (2, 'Garlic');
+        INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Pesto', 2);
+        INSERT INTO recipe_ingredient_lines
+          (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+          VALUES
+            (1, 0, 1, '1', 'built_in_count', 'leaf'),
+            (1, 1, 2, '2', 'built_in_count', 'clove');
+      `)
+
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+      const card = screen.getByRole('heading', { name: 'Pesto' }).closest('article')!
+      await user.click(within(card).getByRole('button', { name: 'Open recipe details: Pesto' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Pesto' })
+      expect(within(dialog).getByText('1 leaf')).toBeVisible()
+      expect(within(dialog).getByText('2 cloves')).toBeVisible()
+
+      await user.click(within(dialog).getByRole('button', { name: 'Close recipe details' }))
+      await user.click(screen.getByRole('button', { name: 'Settings' }))
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Language' }), 'fr')
+      await waitFor(() => expect(document.documentElement).toHaveAttribute('lang', 'fr'))
+      await user.click(screen.getByRole('button', { name: 'Recettes' }))
+      const frenchCard = screen.getByRole('heading', { name: 'Pesto' }).closest('article')!
+      await user.click(within(frenchCard).getByRole('button', { name: 'Ouvrir les détails de la recette: Pesto' }))
+      const frenchDialog = await screen.findByRole('dialog', { name: 'Pesto' })
+      expect(within(frenchDialog).getByText('1 feuille')).toBeVisible()
+      expect(within(frenchDialog).getByText('2 gousses')).toBeVisible()
     })
   })
 
@@ -1315,7 +1351,8 @@ describe('first-run experience', () => {
     await user.click(within(restoredBreadCard).getByRole('button', { name: 'Open recipe details: Bread' }))
     await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Edit recipe' }))
     const ingredientSelect = screen.getByRole('combobox', { name: 'Choose an ingredient' })
-    expect(within(ingredientSelect).queryByRole('option', { name: 'Flour' })).not.toBeInTheDocument()
+    await user.click(ingredientSelect)
+    expect(screen.queryByRole('option', { name: 'Flour' })).not.toBeInTheDocument()
     expect(screen.getByText('Flour')).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Save recipe' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()

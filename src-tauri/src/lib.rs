@@ -2175,18 +2175,42 @@ fn delete_event(id: i64, store: State<'_, EventStore>) -> Result<(), String> {
     store.delete(id)
 }
 
-fn pdf_unit_label(unit: &IngredientUnit, language: &str) -> String {
+fn pdf_unit_label(unit: &IngredientUnit, language: &str, quantity: &str) -> String {
+    let singular = quantity
+        .parse::<f64>()
+        .map(|value| value == 1.0)
+        .unwrap_or(false);
     match unit.kind {
-        IngredientUnitKind::BuiltInCount => match unit.value.as_str() {
-            "piece" => if language == "fr" { "pièce" } else { "piece" }.into(),
-            "clove" => if language == "fr" { "gousse" } else { "clove" }.into(),
-            "can" => if language == "fr" { "boîte" } else { "can" }.into(),
-            "bunch" => if language == "fr" { "botte" } else { "bunch" }.into(),
-            "slice" => if language == "fr" { "tranche" } else { "slice" }.into(),
-            "leaf" => if language == "fr" { "feuille" } else { "leaf" }.into(),
-            "sprig" => if language == "fr" { "brin" } else { "sprig" }.into(),
-            _ => unit.value.clone(),
-        },
+        IngredientUnitKind::BuiltInCount => {
+            let (singular_label, plural_label) = if language == "fr" {
+                match unit.value.as_str() {
+                    "piece" => ("pièce", "pièces"),
+                    "clove" => ("gousse", "gousses"),
+                    "can" => ("boîte", "boîtes"),
+                    "bunch" => ("botte", "bottes"),
+                    "slice" => ("tranche", "tranches"),
+                    "leaf" => ("feuille", "feuilles"),
+                    "sprig" => ("brin", "brins"),
+                    _ => return unit.value.clone(),
+                }
+            } else {
+                match unit.value.as_str() {
+                    "piece" => ("piece", "pieces"),
+                    "clove" => ("clove", "cloves"),
+                    "can" => ("can", "cans"),
+                    "bunch" => ("bunch", "bunches"),
+                    "slice" => ("slice", "slices"),
+                    "leaf" => ("leaf", "leaves"),
+                    "sprig" => ("sprig", "sprigs"),
+                    _ => return unit.value.clone(),
+                }
+            };
+            if singular {
+                singular_label.to_owned()
+            } else {
+                plural_label.to_owned()
+            }
+        }
         IngredientUnitKind::CustomCount => unit.value.clone(),
         _ => unit.value.clone(),
     }
@@ -2308,7 +2332,7 @@ fn export_recipe_pdf_to_connection(
                 format!(
                     "{} {}",
                     pdf_decimal(quantity, language),
-                    pdf_unit_label(unit, language)
+                    pdf_unit_label(unit, language, quantity)
                 )
             } else {
                 pdf_decimal(quantity, language)
@@ -2450,7 +2474,7 @@ fn export_event_recipe_pdf_to_connection(
                 format!(
                     "{} {}",
                     pdf_decimal(&scaled, language),
-                    pdf_unit_label(unit, language)
+                    pdf_unit_label(unit, language, &scaled)
                 )
             } else {
                 pdf_decimal(&scaled, language)
@@ -2587,17 +2611,17 @@ fn append_pdf_shopping_lines(
     language: &str,
 ) -> Result<bool, String> {
     for line in numeric_lines {
-        let amount = line
+        let raw_amount = line
             .display_quantity
             .as_deref()
             .ok_or("Numeric shopping totals require a quantity.")?;
-        let amount = pdf_decimal(amount, language);
+        let amount = pdf_decimal(raw_amount, language);
         let text = if let Some(unit) = &line.unit {
             format!(
                 "{}: {} {}",
                 line.ingredient.name,
                 amount,
-                pdf_unit_label(unit, language)
+                pdf_unit_label(unit, language, raw_amount)
             )
         } else {
             format!("{}: {}", line.ingredient.name, amount)
@@ -4316,6 +4340,29 @@ mod tests {
         assert_eq!(custom_one.identity_key(), custom_two.identity_key());
         assert_eq!(custom_one.identity_key(), "count:custom:soup spoon");
         assert_ne!(built_in_english.identity_key(), custom_one.identity_key());
+    }
+
+    #[test]
+    fn pdf_unit_labels_follow_quantity_and_language() {
+        let leaf = IngredientUnit {
+            kind: IngredientUnitKind::BuiltInCount,
+            value: "leaf".into(),
+        };
+        let grams = IngredientUnit {
+            kind: IngredientUnitKind::Mass,
+            value: "g".into(),
+        };
+        let custom = IngredientUnit {
+            kind: IngredientUnitKind::CustomCount,
+            value: "soup spoon".into(),
+        };
+
+        assert_eq!(pdf_unit_label(&leaf, "en", "1"), "leaf");
+        assert_eq!(pdf_unit_label(&leaf, "en", "2"), "leaves");
+        assert_eq!(pdf_unit_label(&leaf, "fr", "1"), "feuille");
+        assert_eq!(pdf_unit_label(&leaf, "fr", "2"), "feuilles");
+        assert_eq!(pdf_unit_label(&grams, "fr", "2"), "g");
+        assert_eq!(pdf_unit_label(&custom, "en", "2"), "soup spoon");
     }
 
     #[test]
