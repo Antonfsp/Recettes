@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useRef, useState } from 'react'
+import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import './App.css'
@@ -197,7 +197,6 @@ const copy = {
     titleRequired: 'Enter a recipe title.',
     description: 'Description',
     yield: 'Yield (servings)',
-    servings: 'servings',
     prepTimeLabel: 'Prep',
     cookTimeLabel: 'Cook',
     minutesShort: 'min',
@@ -211,7 +210,6 @@ const copy = {
     openRecipeDetails: 'Open recipe details',
     closeRecipeDetails: 'Close recipe details',
     preparationHeading: 'Preparation',
-    exportPdfSuccess: 'PDF exported to',
     cancel: 'Cancel',
     incomplete: 'Incomplete',
     complete: 'Complete',
@@ -251,6 +249,10 @@ const copy = {
     moveUp: 'Move up',
     moveDown: 'Move down',
     remove: 'Remove',
+    mealService: 'Meal service',
+    course: 'Course',
+    chooseRecipe: 'Choose a recipe',
+    noRecipeSearchResults: 'No recipes match your search.',
     eventEntryTitle: 'Plan an event',
     eventEntryDescription: 'Create an Event plan with Meal services and Courses.',
     backToRecipes: 'Back to recipes',
@@ -267,11 +269,18 @@ const copy = {
     courseName: 'Course name',
     courseGuestCount: 'Course guest count',
     recipe: 'Recipe',
-    addRecipeToCourse: 'Add recipe to Course',
+    addRecipeToCourse: 'Add to course',
     recipeEntries: 'Recipe entries',
     recipeEntryGuestCount: 'Recipe-entry guest count',
-    scaledIngredients: 'Scaled ingredients',
-    exportEventRecipePdf: 'Export Recipe PDF',
+    inheritedFromEvent: 'Inherited from event',
+    inheritedFromService: 'Inherited from service',
+    inheritedFromCourse: 'Inherited from course',
+    moveServiceUp: 'Move service up',
+    moveServiceDown: 'Move service down',
+    moveCourseUp: 'Move course up',
+    moveCourseDown: 'Move course down',
+    moveRecipeUp: 'Move recipe up',
+    moveRecipeDown: 'Move recipe down',
     exportEventPdf: 'Export Event PDF',
     noEligibleRecipes: 'Complete a Recipe before adding it to an Event.',
     saveEvent: 'Save Event',
@@ -333,8 +342,7 @@ const copy = {
     title: 'Titre',
     titleRequired: 'Saisissez un titre de recette.',
     description: 'Description',
-    yield: 'Rendement (parts)',
-    servings: 'parts',
+    yield: 'Rendement (couverts)',
     prepTimeLabel: 'Préparation',
     cookTimeLabel: 'Cuisson',
     minutesShort: 'min',
@@ -342,13 +350,12 @@ const copy = {
     cookingTime: 'Cuisson (minutes)',
     preparationSteps: 'Étapes de préparation (une par ligne)',
     tags: 'Mots-clés (séparés par des virgules)',
-    openRecipeDetails: 'Ouvrir les détails de la recette',
-    closeRecipeDetails: 'Fermer les détails de la recette',
-    preparationHeading: 'Préparation',
     saveRecipe: 'Enregistrer la recette',
     exportPdf: 'Exporter en PDF',
     exportPdfError: 'Le PDF n’a pas pu être exporté.',
-    exportPdfSuccess: 'PDF exporté vers',
+    openRecipeDetails: 'Ouvrir les détails de la recette',
+    closeRecipeDetails: 'Fermer les détails de la recette',
+    preparationHeading: 'Préparation',
     cancel: 'Annuler',
     incomplete: 'Incomplète',
     complete: 'Complète',
@@ -388,27 +395,38 @@ const copy = {
     moveUp: 'Monter',
     moveDown: 'Descendre',
     remove: 'Retirer',
+    mealService: 'Service',
+    course: 'Cours',
+    chooseRecipe: 'Choisir une recette',
+    noRecipeSearchResults: 'Aucune recette ne correspond à votre recherche.',
     eventEntryTitle: 'Planifier un événement',
     eventEntryDescription: 'Créez un plan d’événement avec des services et des cours.',
     backToRecipes: 'Retour aux recettes',
     backToEvents: 'Retour aux événements',
     eventName: 'Nom de l’événement',
     eventNameRequired: 'Saisissez un nom d’événement.',
-    defaultGuestCount: 'Invités par défaut',
-    guestCountRequired: 'Saisissez un nombre entier positif d’invités.',
+    defaultGuestCount: 'Couverts par défaut',
+    guestCountRequired: 'Saisissez un nombre entier positif de couverts.',
     addMealService: 'Ajouter un service',
     mealServiceName: 'Nom du service',
     mealServiceDateTime: 'Date et heure',
-    mealServiceGuestCount: 'Invités du service',
+    mealServiceGuestCount: 'Couverts du service',
     addCourse: 'Ajouter un cours',
     courseName: 'Nom du cours',
-    courseGuestCount: 'Invités du cours',
+    courseGuestCount: 'Couverts du cours',
     recipe: 'Recette',
-    addRecipeToCourse: 'Ajouter la recette au cours',
+    addRecipeToCourse: 'Ajouter au cours',
     recipeEntries: 'Entrées de recette',
-    recipeEntryGuestCount: 'Invités de la recette',
-    scaledIngredients: 'Ingrédients ajustés',
-    exportEventRecipePdf: 'Exporter la recette en PDF',
+    recipeEntryGuestCount: 'Couverts de la recette',
+    inheritedFromEvent: 'Hérité de l’événement',
+    inheritedFromService: 'Hérité du service',
+    inheritedFromCourse: 'Hérité du cours',
+    moveServiceUp: 'Monter le service',
+    moveServiceDown: 'Descendre le service',
+    moveCourseUp: 'Monter le cours',
+    moveCourseDown: 'Descendre le cours',
+    moveRecipeUp: 'Monter la recette',
+    moveRecipeDown: 'Descendre la recette',
     exportEventPdf: 'Exporter l’événement en PDF',
     noEligibleRecipes: 'Complétez une recette avant de l’ajouter à un événement.',
     saveEvent: 'Enregistrer l’événement',
@@ -476,7 +494,7 @@ function App() {
   const [systemDark, setSystemDark] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [libraryStatus, setLibraryStatus] = useState<string | null>(null)
-  const [exportStatus, setExportStatus] = useState<string | null>(null)
+  const [exportError, setExportError] = useState<string | null>(null)
   const [libraryReloadCounter, setLibraryReloadCounter] = useState(0)
 
   useEffect(() => {
@@ -706,13 +724,21 @@ function App() {
       setEventError(text.eventNameRequired)
       return
     }
-    const guestCount = Number(eventDraft.guestCount)
-    if (!Number.isInteger(guestCount) || guestCount <= 0) {
+    const guestCount = parseGuestCount(eventDraft.guestCount)
+    if (guestCount === null) {
       setEventError(text.guestCountRequired)
       return
     }
     for (const service of eventDraft.mealServices) {
+      if (service.guestCount !== '' && parseGuestCount(service.guestCount) === null) {
+        setEventError(text.guestCountRequired)
+        return
+      }
       for (const course of service.courses) {
+        if (course.guestCount !== '' && parseGuestCount(course.guestCount) === null) {
+          setEventError(text.guestCountRequired)
+          return
+        }
         for (const entry of course.entries) {
           if (entry.recipeId === null) {
             setEventError(text.noEligibleRecipes)
@@ -720,7 +746,7 @@ function App() {
           }
           if (
             entry.guestCount !== '' &&
-            (!Number.isInteger(Number(entry.guestCount)) || Number(entry.guestCount) <= 0)
+            parseGuestCount(entry.guestCount) === null
           ) {
             setEventError(text.guestCountRequired)
             return
@@ -980,14 +1006,7 @@ function App() {
       </header>
 
       <main className="main-content">
-        {exportStatus && (
-          <p
-            className="recipe-error"
-            role={exportStatus.startsWith(text.exportPdfError) ? 'alert' : 'status'}
-          >
-            {exportStatus}
-          </p>
-        )}
+        {exportError && <p className="recipe-error" role="alert">{exportError}</p>}
         {activeScreen === 'recipes' && (
           <section id="recipes" aria-labelledby="page-title">
             <div className="page-heading">
@@ -1029,7 +1048,7 @@ function App() {
                 onEdit={openRecipeForm}
                 onArchive={archiveRecipe}
                 onExport={async (recipe) => {
-                  setExportStatus(null)
+                  setExportError(null)
                   try {
                     const outputPath = await save({
                       defaultPath: `${recipe.title}.pdf`,
@@ -1041,10 +1060,9 @@ function App() {
                         language,
                         outputPath,
                       })
-                      setExportStatus(`${text.exportPdfSuccess}: ${outputPath}`)
                     }
                   } catch (exportError) {
-                    setExportStatus(exportErrorMessage(exportError, text.exportPdfError))
+                    setExportError(exportErrorMessage(exportError, text.exportPdfError))
                   }
                 }}
               />
@@ -1367,98 +1385,76 @@ function App() {
                         </div>
                         <div className="events-timeline-track" aria-hidden="true"><span /></div>
                         <article className="event-card">
-                        <div className="event-card-header">
-                          <div>
+                          <div className="event-card-header">
                             <h3>{event.name}</h3>
-                            <p>{event.guestCount} {text.servings} <span>·</span> {event.mealServices.length} {text.mealServicesShort}</p>
+                            <p>{formatServings(event.guestCount, language)}</p>
                           </div>
-                        </div>
-                        {event.mealServices.map((service) => (
-                          <div key={service.id}>
-                            <h4>{service.name}</h4>
-                            {service.courses.map((course) => (
-                              <div key={course.id}>
-                                <p>{course.name}</p>
-                                {course.entries.length > 0 && (
-                                  <ul className="event-entries" aria-label={text.recipeEntries}>
-                                    {course.entries.map((entry) => (
-                                      <li key={entry.id}>
-                                        <strong>{entry.recipeTitle}</strong>
-                                        <span>{entry.effectiveGuestCount} {text.servings}</span>
-                                        <ul aria-label={text.scaledIngredients}>
-                                          {entry.ingredientLines.map((line) => (
-                                            <li key={`${line.position}-${line.ingredient.id}`}>
-                                              <span>{line.ingredient.name}</span>
-                                              <span>{formatScaledAmount(line, language)}</span>
-                                            </li>
-                                          ))}
-                                        </ul>
-                                        <button
-                                            type="button"
-                                            className="button button-secondary"
-                                            onClick={async () => {
-                                            const outputPath = await save({
-                                              defaultPath: `${entry.recipeTitle}.pdf`,
-                                              filters: [{ name: 'PDF', extensions: ['pdf'] }],
-                                            })
-                                            if (outputPath) {
-                                              setExportStatus(null)
-                                              try {
-                                                await invoke('export_event_recipe_pdf', {
-                                                  entryId: entry.id,
-                                                  language,
-                                                  outputPath,
-                                                })
-                                                setExportStatus(`${text.exportPdfSuccess}: ${outputPath}`)
-                                              } catch (exportError) {
-                                                setExportStatus(exportErrorMessage(exportError, text.exportPdfError))
-                                              }
-                                            }
-                                          }}
-                                        >
-                                          {text.exportEventRecipePdf}
-                                        </button>
-                                      </li>
-                                    ))}
-                                  </ul>
-                                )}
-                              </div>
+                          <div className="event-actions">
+                            <button
+                              type="button"
+                              className="button button-secondary"
+                              onClick={async () => {
+                                const outputPath = await save({
+                                  defaultPath: `${event.name}.pdf`,
+                                  filters: [{ name: 'PDF', extensions: ['pdf'] }],
+                                })
+                                if (outputPath) {
+                                  setExportError(null)
+                                  try {
+                                    await invoke('export_event_pdf', {
+                                      eventId: event.id,
+                                      language,
+                                      outputPath,
+                                    })
+                                  } catch (exportError) {
+                                    setExportError(exportErrorMessage(exportError, text.exportPdfError))
+                                  }
+                                }
+                              }}
+                            >
+                              {text.exportEventPdf}
+                            </button>
+                            <button type="button" className="button button-secondary" onClick={() => openEventForm(event)}>
+                              {language === 'fr' ? 'Modifier l’événement' : 'Edit Event'}
+                            </button>
+                            <button type="button" className="button button-secondary" onClick={() => handleDeleteEvent(event.id)}>
+                              {text.deleteEvent}
+                            </button>
+                          </div>
+                          <div className="event-services">
+                            {event.mealServices.map((service) => (
+                              <section className="event-service" key={service.id}>
+                                <h4>
+                                  {service.name}
+                                  {service.effectiveGuestCount !== event.guestCount && (
+                                    <span className="event-guest-count"> · {formatServings(service.effectiveGuestCount, language)}</span>
+                                  )}
+                                </h4>
+                                {service.courses.map((course) => (
+                                  <section className="event-course" key={course.id}>
+                                    <h5>
+                                      {course.name}
+                                      {course.effectiveGuestCount !== service.effectiveGuestCount && (
+                                        <span className="event-guest-count"> · {formatServings(course.effectiveGuestCount, language)}</span>
+                                      )}
+                                    </h5>
+                                    {course.entries.length > 0 && (
+                                      <ul className="event-entries" aria-label={text.recipeEntries}>
+                                        {course.entries.map((entry) => (
+                                          <li key={entry.id}>
+                                            <strong>{entry.recipeTitle}</strong>
+                                            {entry.effectiveGuestCount !== course.effectiveGuestCount && (
+                                              <span className="event-guest-count">({formatServings(entry.effectiveGuestCount, language)})</span>
+                                            )}
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    )}
+                                  </section>
+                                ))}
+                              </section>
                             ))}
                           </div>
-                        ))}
-                        <div className="event-actions">
-                        <button
-                          type="button"
-                          className="button button-secondary"
-                          onClick={async () => {
-                            const outputPath = await save({
-                              defaultPath: `${event.name}.pdf`,
-                              filters: [{ name: 'PDF', extensions: ['pdf'] }],
-                            })
-                            if (outputPath) {
-                              setExportStatus(null)
-                              try {
-                                await invoke('export_event_pdf', {
-                                  eventId: event.id,
-                                  language,
-                                  outputPath,
-                                })
-                                setExportStatus(`${text.exportPdfSuccess}: ${outputPath}`)
-                              } catch (exportError) {
-                                setExportStatus(exportErrorMessage(exportError, text.exportPdfError))
-                              }
-                            }
-                            }}
-                          >
-                            {text.exportEventPdf}
-                          </button>
-                          <button type="button" className="button button-secondary" onClick={() => handleDeleteEvent(event.id)}>
-                            {text.deleteEvent}
-                          </button>
-                          <button type="button" className="button button-secondary" onClick={() => openEventForm(event)}>
-                            {language === 'fr' ? 'Modifier l’événement' : 'Edit Event'}
-                          </button>
-                        </div>
                         </article>
                       </div>
                     ))}
@@ -1479,240 +1475,248 @@ function App() {
               <h1 id="page-title">{text.eventEntryTitle}</h1>
             </div>
             {eventDraft && (
-              <form className="event-form" onSubmit={handleSaveEvent}>
-                <label>
-                  <span>{text.eventName}</span>
-                  <input
-                    required
-                    value={eventDraft.name}
-                    onChange={(change) => setEventDraft({ ...eventDraft, name: change.target.value })}
-                  />
-                </label>
-                <label>
-                  <span>{text.defaultGuestCount}</span>
-                  <input
-                    required
-                    type="number"
-                    min="1"
-                    step="1"
+              <form className="event-form" noValidate onSubmit={handleSaveEvent}>
+                <div className="event-form-basics">
+                  <label className="event-form-field">
+                    <span>{text.eventName}</span>
+                    <input
+                      required
+                      value={eventDraft.name}
+                      onChange={(change) => setEventDraft({ ...eventDraft, name: change.target.value })}
+                    />
+                  </label>
+                  <EventGuestCountField
+                    id="event-default-guest-count"
+                    label={text.defaultGuestCount}
                     value={eventDraft.guestCount}
-                    onChange={(change) => setEventDraft({ ...eventDraft, guestCount: change.target.value })}
+                    language={language}
+                    required
+                    onChange={(value) => setEventDraft({ ...eventDraft, guestCount: value })}
                   />
-                </label>
-                {eventDraft.mealServices.map((service, serviceIndex) => (
-                  <fieldset key={serviceIndex}>
-                    <legend>{text.addMealService}</legend>
-                    <label>
-                      <span>{text.mealServiceName}</span>
-                      <input
-                        value={service.name}
-                        onChange={(change) => setEventDraft({
-                          ...eventDraft,
-                          mealServices: eventDraft.mealServices.map((item, index) =>
-                            index === serviceIndex ? { ...item, name: change.target.value } : item),
-                        })}
-                      />
-                    </label>
-                    <label>
-                      <span>{text.mealServiceDateTime}</span>
-                      <input
-                        type="datetime-local"
-                        value={service.dateTime}
-                        onChange={(change) => setEventDraft({
-                          ...eventDraft,
-                          mealServices: eventDraft.mealServices.map((item, index) =>
-                            index === serviceIndex ? { ...item, dateTime: change.target.value } : item),
-                        })}
-                      />
-                    </label>
-                    <label>
-                      <span>{text.mealServiceGuestCount}</span>
-                      <input
-                        type="number"
-                        min="1"
-                        step="1"
-                        value={service.guestCount}
-                        onChange={(change) => setEventDraft({
-                          ...eventDraft,
-                          mealServices: eventDraft.mealServices.map((item, index) =>
-                            index === serviceIndex ? { ...item, guestCount: change.target.value } : item),
-                        })}
-                      />
-                    </label>
-                    {service.courses.map((course, courseIndex) => (
-                      <fieldset key={courseIndex}>
-                        <legend>{text.courseName}</legend>
-                        <label>
-                          <span>{text.courseName}</span>
+                </div>
+                {eventDraft.mealServices.map((service, serviceIndex) => {
+                  const serviceGuestCount = service.guestCount === ''
+                    ? parseGuestCount(eventDraft.guestCount)
+                    : parseGuestCount(service.guestCount)
+                  return (
+                    <fieldset className="event-service-card" key={serviceIndex}>
+                      <legend>{service.name || `${text.mealService} ${serviceIndex + 1}`}</legend>
+                      <div className="event-form-fields">
+                        <label className="event-form-field">
+                          <span>{text.mealServiceName}</span>
                           <input
-                            value={course.name}
+                            value={service.name}
                             onChange={(change) => setEventDraft({
                               ...eventDraft,
                               mealServices: eventDraft.mealServices.map((item, index) =>
-                                index === serviceIndex ? {
-                                  ...item,
-                                  courses: item.courses.map((entry, entryIndex) =>
-                                    entryIndex === courseIndex ? { ...entry, name: change.target.value } : entry),
-                                } : item),
+                                index === serviceIndex ? { ...item, name: change.target.value } : item),
                             })}
                           />
                         </label>
-                        <label>
-                          <span>{text.courseGuestCount}</span>
+                        <label className="event-form-field">
+                          <span>{text.mealServiceDateTime}</span>
                           <input
-                            type="number"
-                            min="1"
-                            step="1"
-                            value={course.guestCount}
+                            type="datetime-local"
+                            value={service.dateTime}
                             onChange={(change) => setEventDraft({
                               ...eventDraft,
                               mealServices: eventDraft.mealServices.map((item, index) =>
-                                index === serviceIndex ? {
-                                  ...item,
-                                  courses: item.courses.map((entry, entryIndex) =>
-                                    entryIndex === courseIndex ? { ...entry, guestCount: change.target.value } : entry),
-                                } : item),
+                                index === serviceIndex ? { ...item, dateTime: change.target.value } : item),
                             })}
                           />
                         </label>
-                        <EventCourseEntries
-                          entries={course.entries}
-                          recipes={recipes.filter((recipe) => recipe.isComplete)}
-                          text={text}
-                          onAdd={(recipeId) => updateCourse(serviceIndex, courseIndex, (course) => ({
-                            ...course,
-                            entries: [...course.entries, {
-                              id: null,
-                              recipeId,
-                              guestCount: '',
-                              position: course.entries.length,
-                            }],
-                          }))}
-                          onChange={(entryIndex, changes) => updateCourse(serviceIndex, courseIndex, (course) => ({
-                            ...course,
-                            entries: course.entries.map((entry, index) =>
-                              index === entryIndex ? { ...entry, ...changes } : entry),
-                          }))}
-                          onMove={(entryIndex, offset) => updateCourse(serviceIndex, courseIndex, (course) => {
-                            const destination = entryIndex + offset
-                            if (destination < 0 || destination >= course.entries.length) return course
-                            const entries = [...course.entries]
-                            const moved = entries[entryIndex]
-                            entries[entryIndex] = entries[destination]
-                            entries[destination] = moved
-                            return {
-                              ...course,
-                              entries: entries.map((entry, index) => ({ ...entry, position: index })),
-                            }
+                        <EventGuestCountField
+                          id={`event-service-${serviceIndex}-guest-count`}
+                          label={text.mealServiceGuestCount}
+                          value={service.guestCount}
+                          language={language}
+                          inheritedGuestCount={parseGuestCount(eventDraft.guestCount)}
+                          inheritedLabel={text.inheritedFromEvent}
+                          onChange={(value) => setEventDraft({
+                            ...eventDraft,
+                            mealServices: eventDraft.mealServices.map((item, index) =>
+                              index === serviceIndex ? { ...item, guestCount: value } : item),
                           })}
-                          onRemove={(entryIndex) => updateCourse(serviceIndex, courseIndex, (course) => ({
-                            ...course,
-                            entries: course.entries
-                              .filter((_, index) => index !== entryIndex)
-                              .map((entry, index) => ({ ...entry, position: index })),
-                          }))}
                         />
-                        <div className="form-actions">
-                          <button
-                            type="button"
-                            className="button button-secondary"
-                            disabled={courseIndex === 0}
-                            onClick={() => setEventDraft({
-                              ...eventDraft,
-                              mealServices: eventDraft.mealServices.map((item, index) =>
-                                index === serviceIndex ? {
-                                  ...item,
-                                  courses: item.courses
-                                    .map((entry, index) => {
-                                      if (index === courseIndex - 1) return { ...entry, position: courseIndex }
-                                      if (index === courseIndex) return { ...entry, position: courseIndex - 1 }
-                                      return entry
-                                    })
-                                    .sort((left, right) => left.position - right.position),
-                                } : item),
-                            })}
-                          >
-                            {language === 'fr' ? 'Monter le cours' : 'Move Course up'}
-                          </button>
-                          <button
-                            type="button"
-                            className="button button-secondary"
-                            disabled={courseIndex === service.courses.length - 1}
-                            onClick={() => setEventDraft({
-                              ...eventDraft,
-                              mealServices: eventDraft.mealServices.map((item, index) =>
-                                index === serviceIndex ? {
-                                  ...item,
-                                  courses: item.courses
-                                    .map((entry, index) => {
-                                      if (index === courseIndex) return { ...entry, position: courseIndex + 1 }
-                                      if (index === courseIndex + 1) return { ...entry, position: courseIndex }
-                                      return entry
-                                    })
-                                    .sort((left, right) => left.position - right.position),
-                                } : item),
-                            })}
-                          >
-                            {language === 'fr' ? 'Descendre le cours' : 'Move Course down'}
-                          </button>
-                        </div>
-                      </fieldset>
-                    ))}
-                    <div className="form-actions">
-                      <button
-                        type="button"
-                        className="button button-secondary"
-                        disabled={serviceIndex === 0}
-                        onClick={() => setEventDraft({
-                          ...eventDraft,
-                          mealServices: eventDraft.mealServices
-                            .map((item, index) => {
-                              if (index === serviceIndex - 1) return { ...item, position: serviceIndex }
-                              if (index === serviceIndex) return { ...item, position: serviceIndex - 1 }
-                              return item
-                            })
-                            .sort((left, right) => left.position - right.position),
-                        })}
-                      >
-                        {language === 'fr' ? 'Monter le service' : 'Move service up'}
-                      </button>
-                      <button
-                        type="button"
-                        className="button button-secondary"
-                        disabled={serviceIndex === eventDraft.mealServices.length - 1}
-                        onClick={() => setEventDraft({
-                          ...eventDraft,
-                          mealServices: eventDraft.mealServices
-                            .map((item, index) => {
-                              if (index === serviceIndex) return { ...item, position: serviceIndex + 1 }
-                              if (index === serviceIndex + 1) return { ...item, position: serviceIndex }
-                              return item
-                            })
-                            .sort((left, right) => left.position - right.position),
-                        })}
-                      >
-                        {language === 'fr' ? 'Descendre le service' : 'Move service down'}
+                      </div>
+                      {service.courses.map((course, courseIndex) => {
+                        const courseGuestCount = course.guestCount === ''
+                          ? serviceGuestCount
+                          : parseGuestCount(course.guestCount)
+                        return (
+                          <fieldset className="event-course-card" key={courseIndex}>
+                            <legend>{course.name || `${text.course} ${courseIndex + 1}`}</legend>
+                            <div className="event-form-fields">
+                              <label className="event-form-field">
+                                <span>{text.courseName}</span>
+                                <input
+                                  value={course.name}
+                                  onChange={(change) => setEventDraft({
+                                    ...eventDraft,
+                                    mealServices: eventDraft.mealServices.map((item, index) =>
+                                      index === serviceIndex ? {
+                                        ...item,
+                                        courses: item.courses.map((entry, entryIndex) =>
+                                          entryIndex === courseIndex ? { ...entry, name: change.target.value } : entry),
+                                      } : item),
+                                  })}
+                                />
+                              </label>
+                              <EventGuestCountField
+                                id={`event-service-${serviceIndex}-course-${courseIndex}-guest-count`}
+                                label={text.courseGuestCount}
+                                value={course.guestCount}
+                                language={language}
+                                inheritedGuestCount={serviceGuestCount}
+                                inheritedLabel={text.inheritedFromService}
+                                onChange={(value) => setEventDraft({
+                                  ...eventDraft,
+                                  mealServices: eventDraft.mealServices.map((item, index) =>
+                                    index === serviceIndex ? {
+                                      ...item,
+                                      courses: item.courses.map((entry, entryIndex) =>
+                                        entryIndex === courseIndex ? { ...entry, guestCount: value } : entry),
+                                    } : item),
+                                })}
+                              />
+                            </div>
+                            <EventCourseEntries
+                              entries={course.entries}
+                              recipes={recipes.filter((recipe) => recipe.isComplete)}
+                              text={text}
+                              language={language}
+                              inheritedGuestCount={courseGuestCount}
+                              idPrefix={`event-service-${serviceIndex}-course-${courseIndex}`}
+                              onAdd={(recipeId) => updateCourse(serviceIndex, courseIndex, (course) => ({
+                                ...course,
+                                entries: [...course.entries, {
+                                  id: null,
+                                  recipeId,
+                                  guestCount: '',
+                                  position: course.entries.length,
+                                }],
+                              }))}
+                              onChange={(entryIndex, changes) => updateCourse(serviceIndex, courseIndex, (course) => ({
+                                ...course,
+                                entries: course.entries.map((entry, index) =>
+                                  index === entryIndex ? { ...entry, ...changes } : entry),
+                              }))}
+                              onMove={(entryIndex, offset) => updateCourse(serviceIndex, courseIndex, (course) => {
+                                const destination = entryIndex + offset
+                                if (destination < 0 || destination >= course.entries.length) return course
+                                const entries = [...course.entries]
+                                const moved = entries[entryIndex]
+                                entries[entryIndex] = entries[destination]
+                                entries[destination] = moved
+                                return {
+                                  ...course,
+                                  entries: entries.map((entry, index) => ({ ...entry, position: index })),
+                                }
+                              })}
+                              onRemove={(entryIndex) => updateCourse(serviceIndex, courseIndex, (course) => ({
+                                ...course,
+                                entries: course.entries
+                                  .filter((_, index) => index !== entryIndex)
+                                  .map((entry, index) => ({ ...entry, position: index })),
+                              }))}
+                            />
+                            <div className="event-editor-actions">
+                              <ReorderIconButton
+                                direction="up"
+                                label={`${text.moveCourseUp}: ${course.name || `${text.course} ${courseIndex + 1}`}`}
+                                disabled={courseIndex === 0}
+                                onClick={() => setEventDraft({
+                                  ...eventDraft,
+                                  mealServices: eventDraft.mealServices.map((item, index) =>
+                                    index === serviceIndex ? {
+                                      ...item,
+                                      courses: item.courses
+                                        .map((entry, index) => {
+                                          if (index === courseIndex - 1) return { ...entry, position: courseIndex }
+                                          if (index === courseIndex) return { ...entry, position: courseIndex - 1 }
+                                          return entry
+                                        })
+                                        .sort((left, right) => left.position - right.position),
+                                    } : item),
+                                })}
+                              />
+                              <ReorderIconButton
+                                direction="down"
+                                label={`${text.moveCourseDown}: ${course.name || `${text.course} ${courseIndex + 1}`}`}
+                                disabled={courseIndex === service.courses.length - 1}
+                                onClick={() => setEventDraft({
+                                  ...eventDraft,
+                                  mealServices: eventDraft.mealServices.map((item, index) =>
+                                    index === serviceIndex ? {
+                                      ...item,
+                                      courses: item.courses
+                                        .map((entry, index) => {
+                                          if (index === courseIndex) return { ...entry, position: courseIndex + 1 }
+                                          if (index === courseIndex + 1) return { ...entry, position: courseIndex }
+                                          return entry
+                                        })
+                                        .sort((left, right) => left.position - right.position),
+                                    } : item),
+                                })}
+                              />
+                            </div>
+                          </fieldset>
+                        )
+                      })}
+                    <div className="event-service-actions">
+                      <div className="event-editor-actions">
+                        <ReorderIconButton
+                          direction="up"
+                          label={`${text.moveServiceUp}: ${service.name || `${text.mealService} ${serviceIndex + 1}`}`}
+                          disabled={serviceIndex === 0}
+                          onClick={() => setEventDraft({
+                            ...eventDraft,
+                            mealServices: eventDraft.mealServices
+                              .map((item, index) => {
+                                if (index === serviceIndex - 1) return { ...item, position: serviceIndex }
+                                if (index === serviceIndex) return { ...item, position: serviceIndex - 1 }
+                                return item
+                              })
+                              .sort((left, right) => left.position - right.position),
+                          })}
+                        />
+                        <ReorderIconButton
+                          direction="down"
+                          label={`${text.moveServiceDown}: ${service.name || `${text.mealService} ${serviceIndex + 1}`}`}
+                          disabled={serviceIndex === eventDraft.mealServices.length - 1}
+                          onClick={() => setEventDraft({
+                            ...eventDraft,
+                            mealServices: eventDraft.mealServices
+                              .map((item, index) => {
+                                if (index === serviceIndex) return { ...item, position: serviceIndex + 1 }
+                                if (index === serviceIndex + 1) return { ...item, position: serviceIndex }
+                                return item
+                              })
+                              .sort((left, right) => left.position - right.position),
+                          })}
+                        />
+                      </div>
+                      <button type="button" className="button button-secondary event-add-course" onClick={() => setEventDraft({
+                        ...eventDraft,
+                        mealServices: eventDraft.mealServices.map((item, index) =>
+                          index === serviceIndex ? {
+                            ...item,
+                            courses: [...item.courses, {
+                              id: null,
+                              name: '',
+                              guestCount: '',
+                              position: item.courses.length,
+                              entries: [],
+                            }],
+                          } : item),
+                      })}>
+                        {text.addCourse}
                       </button>
                     </div>
-                    <button type="button" className="button button-secondary" onClick={() => setEventDraft({
-                      ...eventDraft,
-                      mealServices: eventDraft.mealServices.map((item, index) =>
-                        index === serviceIndex ? {
-                          ...item,
-                          courses: [...item.courses, {
-                            id: null,
-                            name: '',
-                            guestCount: '',
-                            position: item.courses.length,
-                            entries: [],
-                          }],
-                        } : item),
-                    })}>
-                      {text.addCourse}
-                    </button>
                   </fieldset>
-                ))}
-                <button type="button" className="button button-secondary" onClick={() => setEventDraft({
+                  )
+                })}
+                <button type="button" className="button button-secondary event-add-service" onClick={() => setEventDraft({
                   ...eventDraft,
                   mealServices: [...eventDraft.mealServices, {
                     id: null,
@@ -1855,6 +1859,13 @@ const countUnitLabels: Record<Language, Record<string, string>> = {
 
 function ingredientUnitLabel(unit: IngredientUnit, language: Language): string {
   if (unit.kind === 'builtInCount') return countUnitLabels[language][unit.value] ?? unit.value
+  return unit.value
+}
+
+function localizeDecimal(value: string, language: Language): string {
+  return language === 'fr' ? value.replace('.', ',') : value
+}
+
 function formatServings(count: number, language: Language): string {
   return `${count} ${servingUnit(language, count)}`
 }
@@ -1863,23 +1874,16 @@ function servingUnit(language: Language, count: number | null): string {
   if (language === 'fr') return count === 1 ? 'couvert' : 'couverts'
   return count === 1 ? 'serving' : 'servings'
 }
-  return unit.value
-}
 
-function localizeDecimal(value: string, language: Language): string {
-  return language === 'fr' ? value.replace('.', ',') : value
+function parseGuestCount(value: string): number | null {
+  const count = Number(value)
+  return value !== '' && Number.isInteger(count) && count > 0 ? count : null
 }
 
 function formatIngredientAmount(line: RecipeIngredientLine, language: Language): string {
   if (line.qualitativeAmount) return line.qualitativeAmount
   if (!line.quantity || !line.unit) return ''
   return `${localizeDecimal(line.quantity, language)} ${ingredientUnitLabel(line.unit, language)}`
-}
-
-function formatScaledAmount(line: ScaledIngredientLine, language: Language): string {
-  if (line.qualitativeAmount) return line.qualitativeAmount
-  if (!line.displayQuantity || !line.unit) return ''
-  return `${localizeDecimal(line.displayQuantity, language)} ${ingredientUnitLabel(line.unit, language)}`
 }
 
 function RecipeList({
@@ -1903,10 +1907,6 @@ function RecipeList({
   onArchive: (id: number) => void
   onExport: (recipe: Recipe) => void
 }) {
-  return (
-    <div className="recipe-library">
-      <div className="recipe-library-toolbar">
-        <label className="recipe-search">
   const [selectedRecipe, setSelectedRecipe] = useState<Recipe | null>(null)
   const dialogRef = useRef<HTMLDialogElement>(null)
 
@@ -1941,6 +1941,10 @@ function RecipeList({
     setSelectedRecipe(null)
   }
 
+  return (
+    <div className="recipe-library">
+      <div className="recipe-library-toolbar">
+        <label className="recipe-search">
           <span>{text.searchRecipes}</span>
           <input
             type="search"
@@ -1969,10 +1973,6 @@ function RecipeList({
                   {recipe.tags.map((tag, index) => <li key={`${tag}-${index}`}>{tag}</li>)}
                 </ul>
               )}
-            </article>
-          ))}
-        </div>
-      )}
               <button
                 type="button"
                 className="recipe-card-trigger"
@@ -1980,10 +1980,10 @@ function RecipeList({
                 aria-haspopup="dialog"
                 onClick={() => setSelectedRecipe(recipe)}
               />
-    </div>
-  )
-}
-
+            </article>
+          ))}
+        </div>
+      )}
       {selectedRecipe && (
         <dialog
           ref={dialogRef}
@@ -2108,10 +2108,17 @@ function RecipeList({
           </footer>
         </dialog>
       )}
+    </div>
+  )
+}
+
 function EventCourseEntries({
   entries,
   recipes,
   text,
+  language,
+  inheritedGuestCount,
+  idPrefix,
   onAdd,
   onChange,
   onMove,
@@ -2120,84 +2127,282 @@ function EventCourseEntries({
   entries: EventRecipeEntryInput[]
   recipes: Recipe[]
   text: RecipeListText
+  language: Language
+  inheritedGuestCount: number | null
+  idPrefix: string
   onAdd: (recipeId: number) => void
   onChange: (entryIndex: number, changes: Partial<EventRecipeEntryInput>) => void
   onMove: (entryIndex: number, offset: -1 | 1) => void
   onRemove: (entryIndex: number) => void
 }) {
   const [selectedRecipeId, setSelectedRecipeId] = useState('')
-  const [error, setError] = useState<string | null>(null)
+  const [recipeQuery, setRecipeQuery] = useState('')
+  const [isRecipeListOpen, setIsRecipeListOpen] = useState(false)
+  const [activeRecipeIndex, setActiveRecipeIndex] = useState(-1)
+  const matchingRecipes = recipes.filter((recipe) =>
+    recipe.title.toLocaleLowerCase(language).includes(recipeQuery.trim().toLocaleLowerCase(language)),
+  )
+  const selectedRecipe = recipes.find((recipe) => recipe.id === Number(selectedRecipeId))
+  const recipePickerId = `${idPrefix}-recipe-picker`
+  const recipeListId = `${idPrefix}-recipe-options`
+
+  function chooseRecipe(recipe: Recipe) {
+    setSelectedRecipeId(String(recipe.id))
+    setRecipeQuery(recipe.title)
+    setIsRecipeListOpen(false)
+    setActiveRecipeIndex(-1)
+  }
+
+  function handleRecipeSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      setIsRecipeListOpen(true)
+      setActiveRecipeIndex((current) =>
+        Math.min(current < 0 ? 0 : current + 1, matchingRecipes.length - 1),
+      )
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      setIsRecipeListOpen(true)
+      setActiveRecipeIndex((current) =>
+        current < 0 ? matchingRecipes.length - 1 : Math.max(current - 1, 0),
+      )
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      if (isRecipeListOpen && matchingRecipes[activeRecipeIndex]) {
+        chooseRecipe(matchingRecipes[activeRecipeIndex])
+      }
+    } else if (event.key === 'Escape') {
+      setIsRecipeListOpen(false)
+    }
+  }
 
   function addEntry() {
     const recipeId = Number(selectedRecipeId)
     if (!Number.isInteger(recipeId) || recipeId <= 0) {
-      setError(text.noEligibleRecipes)
       return
     }
     onAdd(recipeId)
-    setError(null)
+    setSelectedRecipeId('')
+    setRecipeQuery('')
   }
 
   return (
     <section className="event-entry-editor">
-      <label>
-        <span>{text.recipe}</span>
-        <select
-          aria-label={text.recipe}
-          value={selectedRecipeId}
-          onChange={(event) => setSelectedRecipeId(event.target.value)}
+      <div className="event-add-recipe">
+        <div className="event-recipe-picker">
+          <label htmlFor={recipePickerId}>{text.chooseRecipe}</label>
+          <div className="event-recipe-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="10.8" cy="10.8" r="6.3" />
+              <path d="m15.4 15.4 4.2 4.2" />
+            </svg>
+            <input
+              id={recipePickerId}
+              type="search"
+              role="combobox"
+              aria-label={text.chooseRecipe}
+              aria-autocomplete="list"
+              aria-expanded={isRecipeListOpen && matchingRecipes.length > 0}
+              aria-controls={recipeListId}
+              aria-activedescendant={
+                isRecipeListOpen && activeRecipeIndex >= 0 && matchingRecipes[activeRecipeIndex]
+                  ? `${recipeListId}-${matchingRecipes[activeRecipeIndex].id}`
+                  : undefined
+              }
+              autoComplete="off"
+              value={selectedRecipe?.title ?? recipeQuery}
+              onFocus={(event) => {
+                setIsRecipeListOpen(true)
+                if (selectedRecipeId) event.currentTarget.select()
+              }}
+              onBlur={() => setIsRecipeListOpen(false)}
+              onChange={(event) => {
+                setSelectedRecipeId('')
+                setRecipeQuery(event.target.value)
+                setActiveRecipeIndex(-1)
+                setIsRecipeListOpen(true)
+              }}
+              onKeyDown={handleRecipeSearchKeyDown}
+            />
+          </div>
+          {isRecipeListOpen && matchingRecipes.length > 0 && (
+            <ul id={recipeListId} className="event-recipe-options" role="listbox">
+              {matchingRecipes.map((recipe, index) => (
+                <li
+                  id={`${recipeListId}-${recipe.id}`}
+                  key={recipe.id}
+                  role="option"
+                  aria-selected={recipe.id === Number(selectedRecipeId)}
+                  className={index === activeRecipeIndex ? 'active' : undefined}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onMouseEnter={() => setActiveRecipeIndex(index)}
+                  onClick={() => chooseRecipe(recipe)}
+                >
+                  {recipe.title}
+                </li>
+              ))}
+            </ul>
+          )}
+          {isRecipeListOpen && recipeQuery.trim() && matchingRecipes.length === 0 && (
+            <p className="event-no-recipes" role="status">{text.noRecipeSearchResults}</p>
+          )}
+        </div>
+        <button
+          type="button"
+          className="button button-secondary"
+          disabled={!selectedRecipeId}
+          onClick={addEntry}
         >
-          <option value="">{text.recipe}</option>
-          {recipes.map((recipe) => (
-            <option key={recipe.id} value={recipe.id}>{recipe.title}</option>
-          ))}
-        </select>
-      </label>
-      <button type="button" className="button button-secondary" onClick={addEntry}>
-        {text.addRecipeToCourse}
-      </button>
+          {text.addRecipeToCourse}
+        </button>
+      </div>
+      {recipes.length === 0 && <p className="event-no-recipes">{text.noEligibleRecipes}</p>}
       <ol className="event-recipe-entries" aria-label={text.recipeEntries}>
-        {entries.map((entry, index) => (
-          <li key={entry.id ?? `new-${index}`}>
-            <strong>
-              {recipes.find((recipe) => recipe.id === entry.recipeId)?.title ?? entry.recipeTitle ?? text.recipe}
-            </strong>
-            <label>
-              <span>{text.recipeEntryGuestCount}</span>
-              <input
-                type="number"
+        {entries.map((entry, index) => {
+          const recipeTitle = recipes.find((recipe) => recipe.id === entry.recipeId)?.title
+            ?? entry.recipeTitle
+            ?? text.recipe
+          return (
+            <li className="event-recipe-entry" key={entry.id ?? `new-${index}`}>
+              <strong title={recipeTitle}>{recipeTitle}</strong>
+              <EventGuestCountField
+                id={`${idPrefix}-recipe-${index}-guest-count`}
+                label={text.recipeEntryGuestCount}
                 value={entry.guestCount}
-                onChange={(event) => onChange(index, { guestCount: event.target.value })}
+                language={language}
+                inheritedGuestCount={inheritedGuestCount}
+                inheritedLabel={text.inheritedFromCourse}
+                compact
+                onChange={(value) => onChange(index, { guestCount: value })}
               />
-            </label>
-            <button
-              type="button"
-              className="button button-secondary"
-              disabled={index === 0}
-              onClick={() => onMove(index, -1)}
-            >
-              {text.moveUp}
-            </button>
-            <button
-              type="button"
-              className="button button-secondary"
-              disabled={index === entries.length - 1}
-              onClick={() => onMove(index, 1)}
-            >
-              {text.moveDown}
-            </button>
-            <button
-              type="button"
-              className="button button-secondary"
-              onClick={() => onRemove(index)}
-            >
-              {text.remove}
-            </button>
-          </li>
-        ))}
+              <div className="event-item-actions">
+                <ReorderIconButton
+                  direction="up"
+                  disabled={index === 0}
+                  label={`${text.moveRecipeUp}: ${recipeTitle}`}
+                  onClick={() => onMove(index, -1)}
+                />
+                <ReorderIconButton
+                  direction="down"
+                  disabled={index === entries.length - 1}
+                  label={`${text.moveRecipeDown}: ${recipeTitle}`}
+                  onClick={() => onMove(index, 1)}
+                />
+                <RemoveRecipeButton
+                  label={`${text.remove} ${recipeTitle}`}
+                  onClick={() => onRemove(index)}
+                />
+              </div>
+            </li>
+          )
+        })}
       </ol>
-      {error && <p className="recipe-error" role="alert">{error}</p>}
     </section>
+  )
+}
+
+function EventGuestCountField({
+  id,
+  label,
+  value,
+  language,
+  onChange,
+  required = false,
+  inheritedGuestCount,
+  inheritedLabel,
+  compact = false,
+}: {
+  id: string
+  label: string
+  value: string
+  language: Language
+  onChange: (value: string) => void
+  required?: boolean
+  inheritedGuestCount?: number | null
+  inheritedLabel?: string
+  compact?: boolean
+}) {
+  const hintId = `${id}-hint`
+  const inherited = value === '' && inheritedGuestCount !== null && inheritedGuestCount !== undefined
+
+  return (
+    <div className={`event-form-field event-guest-count-field${compact ? ' compact' : ''}`}>
+      <label className={compact ? 'sr-only' : undefined} htmlFor={id}>{label}</label>
+      <div className="event-number-input">
+        <input
+          id={id}
+          type="number"
+          min="1"
+          step="1"
+          required={required}
+          value={value}
+          aria-describedby={inherited ? hintId : undefined}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <span aria-hidden="true">{servingUnit(language, value === '' ? null : Number(value))}</span>
+      </div>
+      {inherited && inheritedGuestCount !== null && inheritedGuestCount !== undefined && inheritedLabel && (
+        <span
+          id={hintId}
+          className="event-inherited-hint"
+          title={`${inheritedLabel}: ${formatServings(inheritedGuestCount, language)}`}
+        >
+          {compact ? (
+            <>
+              <span className="sr-only">{inheritedLabel}: {formatServings(inheritedGuestCount, language)}</span>
+              <span className="event-inherited-value" aria-hidden="true">
+                ↳ {formatServings(inheritedGuestCount, language)}
+              </span>
+            </>
+          ) : `${inheritedLabel}: ${formatServings(inheritedGuestCount, language)}`}
+        </span>
+      )}
+    </div>
+  )
+}
+
+function ReorderIconButton({
+  direction,
+  label,
+  disabled,
+  onClick,
+}: {
+  direction: 'up' | 'down'
+  label: string
+  disabled: boolean
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      className="button button-secondary event-reorder-button"
+      aria-label={label}
+      title={label}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        {direction === 'up'
+          ? <path d="M12 19V5m-6 6 6-6 6 6" />
+          : <path d="M12 5v14m6-6-6 6-6-6" />}
+      </svg>
+    </button>
+  )
+}
+
+function RemoveRecipeButton({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      className="button button-secondary event-item-icon-button"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M4 7h16m-10 4v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3" />
+      </svg>
+    </button>
   )
 }
 

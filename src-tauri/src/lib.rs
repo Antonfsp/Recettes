@@ -2290,7 +2290,7 @@ fn export_recipe_pdf_to_connection(
     } else {
         "Preparation"
     };
-    let servings_label = if french { "parts" } else { "servings" };
+    let servings_label = if french { "couverts" } else { "servings" };
     let mut blocks = vec![PdfBlock::Title(title.clone())];
     if let Some(description) = description {
         blocks.push(PdfBlock::Subsection("Description".into()));
@@ -2417,11 +2417,8 @@ fn export_event_recipe_pdf_to_connection(
     }
 
     let french = language == "fr";
-    let event_label = if french { "Événement" } else { "Event" };
-    let service_label = if french { "Service" } else { "Meal service" };
-    let course_label = if french { "Cours" } else { "Course" };
-    let guests_label = if french { "Invités" } else { "Guests" };
-    let servings_label = if french { "parts" } else { "servings" };
+    let guests_label = if french { "Couverts" } else { "Guests" };
+    let servings_label = if french { "couverts" } else { "servings" };
     let ingredients_label = if french {
         "Ingrédients"
     } else {
@@ -2434,9 +2431,9 @@ fn export_event_recipe_pdf_to_connection(
     };
     let mut blocks = vec![
         PdfBlock::Title(title.clone()),
-        PdfBlock::Metadata(format!("{event_label}: {event_name}")),
-        PdfBlock::Metadata(format!("{service_label}: {service_name}")),
-        PdfBlock::Metadata(format!("{course_label}: {course_name}")),
+        PdfBlock::Metadata(event_name.to_string()),
+        PdfBlock::Subsection(service_name.to_string()),
+        PdfBlock::NestedHeading(course_name.to_string()),
         PdfBlock::Metadata(format!("{guests_label}: {guest_count} {servings_label}")),
     ];
     if let Some(description) = description {
@@ -2497,11 +2494,9 @@ fn export_event_pdf_to_connection(
 ) -> Result<(), String> {
     let event = EventStore::load(connection, event_id)?;
     let french = language == "fr";
-    let guests_label = if french { "Invités" } else { "Guests" };
-    let servings_label = if french { "parts" } else { "servings" };
+    let guests_label = if french { "Couverts" } else { "Guests" };
+    let servings_label = if french { "couverts" } else { "servings" };
     let menu_label = if french { "Menu" } else { "Menu" };
-    let service_label = if french { "Service" } else { "Meal service" };
-    let course_label = if french { "Cours" } else { "Course" };
     let no_services_label = if french {
         "Aucun service repas"
     } else {
@@ -2541,18 +2536,12 @@ fn export_event_pdf_to_connection(
         blocks.push(PdfBlock::Paragraph(no_services_label.into()));
     }
     for service in &event.meal_services {
-        blocks.push(PdfBlock::Subsection(format!(
-            "{service_label}: {}",
-            service.name
-        )));
+        blocks.push(PdfBlock::Subsection(service.name.clone()));
         if service.courses.is_empty() {
             blocks.push(PdfBlock::Paragraph(no_entries_label.into()));
         }
         for course in &service.courses {
-            blocks.push(PdfBlock::NestedHeading(format!(
-                "{course_label}: {}",
-                course.name
-            )));
+            blocks.push(PdfBlock::NestedHeading(course.name.clone()));
             if course.entries.is_empty() {
                 blocks.push(PdfBlock::Paragraph(no_entries_label.into()));
             }
@@ -2684,9 +2673,9 @@ fn write_pdf(title: &str, blocks: Vec<PdfBlock>, output_path: &str) -> Result<()
             PdfBlock::Section(text) => (
                 text,
                 PdfTextStyle {
-                    font_size: 14.0,
-                    line_height_mm: 7.0,
-                    gap_before_mm: 7.0,
+                    font_size: 16.0,
+                    line_height_mm: 8.0,
+                    gap_before_mm: 10.0,
                     left_margin_mm: 15.0,
                     max_chars: 62,
                 },
@@ -2695,9 +2684,9 @@ fn write_pdf(title: &str, blocks: Vec<PdfBlock>, output_path: &str) -> Result<()
             PdfBlock::Subsection(text) => (
                 text,
                 PdfTextStyle {
-                    font_size: 11.0,
-                    line_height_mm: 5.5,
-                    gap_before_mm: 4.0,
+                    font_size: 12.0,
+                    line_height_mm: 6.0,
+                    gap_before_mm: 7.0,
                     left_margin_mm: 15.0,
                     max_chars: 82,
                 },
@@ -2706,9 +2695,9 @@ fn write_pdf(title: &str, blocks: Vec<PdfBlock>, output_path: &str) -> Result<()
             PdfBlock::NestedHeading(text) => (
                 text,
                 PdfTextStyle {
-                    font_size: 10.0,
-                    line_height_mm: 5.0,
-                    gap_before_mm: 2.0,
+                    font_size: 11.0,
+                    line_height_mm: 5.5,
+                    gap_before_mm: 4.0,
                     left_margin_mm: 20.0,
                     max_chars: 84,
                 },
@@ -3063,14 +3052,14 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Dîner d’été"));
-        assert!(text.contains("Événement"));
-        assert!(text.contains("Service"));
-        assert!(text.contains("Cours"));
         assert!(text.contains("Ingrédients"));
         assert!(text.contains("Préparation"));
         assert!(text.contains("Dîner"));
         assert!(text.contains("Plat"));
-        assert!(text.contains("6 parts"));
+        assert!(!text.contains("Événement:"));
+        assert!(!text.contains("Service:"));
+        assert!(!text.contains("Cours:"));
+        assert!(text.contains("Couverts: 6 couverts"));
         assert!(text.contains("Flour: 1,5 kg"));
         assert!(text.contains("Salt: au goût"));
         assert!(text.contains("• Flour: 1,5 kg"));
@@ -3196,6 +3185,9 @@ mod tests {
         assert!(text.contains("Bread"));
         assert!(text.contains("Dinner"));
         assert!(text.contains("Main course"));
+        assert!(!text.contains("Event:"));
+        assert!(!text.contains("Meal service:"));
+        assert!(!text.contains("Course:"));
         assert!(text.contains("Brunch Subtotal"));
         assert!(text.contains("2 kg"));
         assert!(text.contains("Dinner Subtotal"));
@@ -3259,8 +3251,12 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Goûter"));
-        assert!(text.contains("Service: Collation"));
-        assert!(text.contains("Cours: Dessert"));
+        assert!(text.contains("Couverts: 4 couverts"));
+        assert!(text.contains("Collation"));
+        assert!(text.contains("Dessert"));
+        assert!(!text.contains("Événement:"));
+        assert!(!text.contains("Service: Collation"));
+        assert!(!text.contains("Cours: Dessert"));
         assert!(text.contains("Aucune recette prévue"));
         assert!(text.contains("Sous-total: Collation"));
         assert!(text.contains("Aucun ingrédient nécessaire"));
@@ -3331,7 +3327,7 @@ mod tests {
         assert!(pdf_text.contains("Ingr"));
         assert!(pdf_text.contains("Pain français"));
         assert!(pdf_text.contains("Une miche quotidienne"));
-        assert!(pdf_text.contains("4 parts"));
+        assert!(pdf_text.contains("4 couverts"));
         assert!(pdf_text.contains("• Flour: 500 g"));
         assert!(pdf_text.contains("1. Mix ingredients"));
         assert!(pdf_text.find("Flour").unwrap() < pdf_text.find("Salt").unwrap());

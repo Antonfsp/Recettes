@@ -989,7 +989,7 @@ describe('first-run experience', () => {
 
       fireEvent.change(screen.getByRole('textbox', { name: 'Titre' }), { target: { value: 'Soupe' } })
       fireEvent.change(screen.getByRole('textbox', { name: 'Description' }), { target: { value: 'Une recette maison' } })
-      fireEvent.change(screen.getByRole('spinbutton', { name: 'Rendement (parts)' }), { target: { value: '4' } })
+      fireEvent.change(screen.getByRole('spinbutton', { name: 'Rendement (couverts)' }), { target: { value: '4' } })
       fireEvent.change(screen.getByRole('spinbutton', { name: 'Préparation (minutes)' }), { target: { value: '15' } })
       fireEvent.change(screen.getByRole('spinbutton', { name: 'Cuisson (minutes)' }), { target: { value: '30' } })
       fireEvent.change(screen.getByRole('textbox', { name: 'Étapes de préparation (une par ligne)' }), { target: { value: 'Couper les légumes\nLaisser mijoter' } })
@@ -1143,7 +1143,7 @@ describe('first-run experience', () => {
     })
   })
 
-  it('exports an Event Recipe entry with its context and effective guest count', async () => {
+  it('offers Event PDF export without per-Recipe export buttons', async () => {
     Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
     database.exec(`
       INSERT INTO ingredients (id, name) VALUES (1, 'Flour'), (2, 'Salt');
@@ -1167,14 +1167,27 @@ describe('first-run experience', () => {
     await screen.findByRole('heading', { name: 'Recipes' })
     await user.click(screen.getByRole('button', { name: 'Events' }))
 
-    expect(await screen.findByRole('heading', { name: 'Summer dinner' })).toBeVisible()
-    await user.click(screen.getByRole('button', { name: 'Export Recipe PDF' }))
+    const eventHeading = await screen.findByRole('heading', { name: 'Summer dinner' })
+    expect(eventHeading).toBeVisible()
+    const eventCard = eventHeading.closest('article')
+    expect(eventCard).not.toBeNull()
+    const actions = eventCard!.querySelector('.event-actions')
+    const services = eventCard!.querySelector('.event-services')
+    expect(actions?.compareDocumentPosition(services!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+    expect(within(eventCard!).getByRole('heading', { name: 'Dinner', level: 4 })).toBeVisible()
+    expect(within(eventCard!).getByRole('heading', { name: 'Main', level: 5 })).toBeVisible()
+    expect(within(eventCard!).queryByText('Flour')).not.toBeInTheDocument()
+    expect(within(eventCard!).getByText('8 servings')).toBeVisible()
+    expect(within(eventCard!).getByText('(6 servings)')).toBeVisible()
+    expect(within(eventCard!).queryByRole('button', { name: 'Export Recipe PDF' })).not.toBeInTheDocument()
+    await user.click(within(eventCard!).getByRole('button', { name: 'Export Event PDF' }))
 
-    expect(invoke).toHaveBeenCalledWith('export_event_recipe_pdf', {
-      entryId: 1,
+    expect(invoke).toHaveBeenCalledWith('export_event_pdf', {
+      eventId: 1,
       language: 'en',
       outputPath: '/tmp/recipe.pdf',
     })
+    expect(screen.queryByText(/PDF exported to/)).not.toBeInTheDocument()
   })
 
   it('searches Events by any name in the Event block and retains the whole matching Event', async () => {
@@ -1258,8 +1271,9 @@ describe('first-run experience', () => {
     expect(await screen.findByRole('heading', { name: 'Family dinner' })).toBeVisible()
     expect(screen.getByText('Bread')).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Edit Event' }))
-    const recipeSelect = screen.getByRole('combobox', { name: 'Recipe' })
-    expect(within(recipeSelect).queryByRole('option', { name: 'Bread' })).not.toBeInTheDocument()
+    const recipeSelect = screen.getByRole('combobox', { name: 'Choose a recipe' })
+    await user.type(recipeSelect, 'Bread')
+    expect(screen.queryByRole('option', { name: 'Bread' })).not.toBeInTheDocument()
     expect(screen.getByText('Bread')).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Save Event' }))
     expect(await screen.findByRole('heading', { name: 'Family dinner' })).toBeVisible()
@@ -1362,7 +1376,7 @@ describe('first-run experience', () => {
     await user.click(screen.getByRole('button', { name: 'Événements' }))
     await user.click(screen.getByRole('button', { name: 'Planifier un événement' }))
     await user.type(screen.getByRole('textbox', { name: 'Nom de l’événement' }), 'Dîner d’été')
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Invités par défaut' }), { target: { value: '12' } })
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Couverts par défaut' }), { target: { value: '12' } })
     await user.click(screen.getByRole('button', { name: 'Ajouter un service' }))
     await user.type(screen.getByRole('textbox', { name: 'Nom du service' }), 'Dîner')
     await user.click(screen.getByRole('button', { name: 'Ajouter un cours' }))
@@ -1392,24 +1406,54 @@ describe('first-run experience', () => {
     await user.type(screen.getByRole('textbox', { name: 'Event name' }), 'Wedding')
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Default guests' }), { target: { value: '4' } })
     await user.click(screen.getByRole('button', { name: 'Add Meal service' }))
+    expect(screen.getByText('Inherited from event: 4 servings')).toBeVisible()
     await user.type(screen.getByRole('textbox', { name: 'Meal-service name' }), 'Dinner')
+    expect(screen.getByRole('button', { name: 'Move service up: Dinner' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Move service down: Dinner' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Add Course' }))
     await user.type(screen.getByRole('textbox', { name: 'Course name' }), 'Main')
 
-    const course = screen.getByRole('group', { name: 'Course name' })
+    const course = screen.getByRole('group', { name: 'Main' })
+    expect(within(course).getByRole('button', { name: 'Move course up: Main' })).toBeDisabled()
+    expect(within(course).getByRole('button', { name: 'Move course down: Main' })).toBeDisabled()
+    const serviceCount = screen.getByRole('spinbutton', { name: /Meal-service guest count/ })
+    fireEvent.change(serviceCount, { target: { value: '0' } })
+    await user.click(screen.getByRole('button', { name: 'Save Event' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a positive whole-number guest count.')
+    fireEvent.change(serviceCount, { target: { value: '' } })
+    const courseCount = within(course).getByRole('spinbutton', { name: /Course guest count/ })
+    fireEvent.change(courseCount, { target: { value: '0' } })
+    await user.click(screen.getByRole('button', { name: 'Save Event' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a positive whole-number guest count.')
+    fireEvent.change(courseCount, { target: { value: '' } })
+    const recipeSelect = within(course).getByRole('combobox', { name: 'Choose a recipe' })
+    const addRecipe = within(course).getByRole('button', { name: 'Add to course' })
+    expect(addRecipe).toBeDisabled()
+    await user.type(recipeSelect, 'Unfinished')
     expect(within(course).queryByRole('option', { name: 'Unfinished' })).not.toBeInTheDocument()
-    const recipeSelect = within(course).getByRole('combobox', { name: 'Recipe' })
-    await user.selectOptions(recipeSelect, '1')
-    await user.click(within(course).getByRole('button', { name: 'Add recipe to Course' }))
-    await user.selectOptions(recipeSelect, '2')
-    await user.click(within(course).getByRole('button', { name: 'Add recipe to Course' }))
+    await user.clear(recipeSelect)
+    await user.type(recipeSelect, 'Bread')
+    await user.click(within(course).getByRole('option', { name: 'Bread' }))
+    expect(addRecipe).toBeEnabled()
+    await user.click(addRecipe)
+    expect(addRecipe).toBeDisabled()
+    await user.type(recipeSelect, 'Soup')
+    await user.keyboard('{ArrowDown}{Enter}')
+    await user.click(addRecipe)
 
     const entries = within(course).getByRole('list', { name: 'Recipe entries' })
     expect(within(entries).getAllByRole('listitem')).toHaveLength(2)
-    await user.click(within(within(entries).getAllByRole('listitem')[1]).getByRole('button', { name: 'Move up' }))
+    await user.click(within(within(entries).getAllByRole('listitem')[1]).getByRole('button', { name: 'Move recipe up: Soup' }))
     const moved = within(entries).getAllByRole('listitem')
     expect(moved[0]).toHaveTextContent('Soup')
-    expect(within(entries).getAllByRole('button', { name: 'Move down' })[0]).toBeEnabled()
+    expect(moved[0]).toHaveClass('event-recipe-entry')
+    expect(within(entries).getByRole('button', { name: 'Move recipe down: Soup' })).toBeEnabled()
+    expect(within(moved[0]).getByRole('button', { name: 'Remove Soup' })).toBeInTheDocument()
+    const recipeGuestCount = within(moved[0]).getByRole('spinbutton', { name: /Recipe-entry guest count/ })
+    expect(recipeGuestCount).toHaveAttribute('min', '1')
+    expect(recipeGuestCount).toHaveAttribute('step', '1')
+    expect(within(moved[0]).getByText('↳ 4 servings')).toBeVisible()
+    expect(within(moved[0]).getByText('Inherited from course: 4 servings')).toHaveClass('sr-only')
 
     await user.click(screen.getByRole('button', { name: 'Save Event' }))
 
@@ -1418,10 +1462,10 @@ describe('first-run experience', () => {
     expect(persistedEntries.children).toHaveLength(2)
     expect(persistedEntries.children[0]).toHaveTextContent('Soup')
     expect(persistedEntries.children[1]).toHaveTextContent('Bread')
-    const scaledLists = screen.getAllByRole('list', { name: 'Scaled ingredients' })
-    expect(scaledLists).toHaveLength(2)
-    expect(scaledLists[0]).toHaveTextContent('6 g')
-    expect(scaledLists[1]).toHaveTextContent('6 g')
+    expect(screen.queryByRole('button', { name: 'Export Recipe PDF' })).not.toBeInTheDocument()
+    const eventCard = screen.getByRole('heading', { name: 'Wedding' }).closest('article')
+    expect(within(eventCard!).queryByText('Flour')).not.toBeInTheDocument()
+    expect(within(eventCard!).queryByText('6 g')).not.toBeInTheDocument()
   })
 
   it('keeps shopping totals in the Event PDF instead of the Events screen', async () => {
@@ -1462,7 +1506,7 @@ describe('first-run experience', () => {
     })
   })
 
-  it('resolves guest counts from entry, Course, Meal service and Event with localized scaling', async () => {
+  it('shows guest counts only when they differ from their parent group', async () => {
     database.exec(`
       INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
       INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Units', 4), (2, 'Fraction', 4);
@@ -1494,14 +1538,24 @@ describe('first-run experience', () => {
     await user.click(screen.getByRole('button', { name: 'Événements' }))
 
     expect(await screen.findByRole('heading', { name: 'Banquet' })).toBeVisible()
-    const scaledLists = screen.getAllByRole('list', { name: 'Ingrédients ajustés' })
-    expect(scaledLists.map((list) => list.textContent)).toEqual([
-      'Flour12 g',
-      'Flour8 g',
-      'Flour4 g',
-      'Flour2 g',
-      'Flour1,01 g',
-    ])
+    const eventCard = screen.getByRole('heading', { name: 'Banquet' }).closest('article')
+    expect(within(eventCard!).queryByRole('button', { name: 'Exporter la recette en PDF' })).not.toBeInTheDocument()
+    expect(within(eventCard!).queryByText('Flour')).not.toBeInTheDocument()
+    expect(eventCard!.querySelector('.event-card-header p')).toHaveTextContent('12 couverts')
+    expect(eventCard!.querySelectorAll('.event-service h4 .event-guest-count')).toHaveLength(3)
+    expect(
+      Array.from(eventCard!.querySelectorAll('.event-service h4 .event-guest-count')).map(
+        (count) => count.textContent?.trim(),
+      ),
+    ).toEqual(['· 8 couverts', '· 8 couverts', '· 8 couverts'])
+    expect(eventCard!.querySelectorAll('.event-course h5 .event-guest-count')).toHaveLength(2)
+    expect(
+      Array.from(eventCard!.querySelectorAll('.event-course h5 .event-guest-count')).map(
+        (count) => count.textContent?.trim(),
+      ),
+    ).toEqual(['· 4 couverts', '· 4 couverts'])
+    expect(eventCard!.querySelectorAll('.event-entries .event-guest-count')).toHaveLength(1)
+    expect(eventCard!.querySelector('.event-entries .event-guest-count')).toHaveTextContent('2 couverts')
   })
 
   it('requires a positive whole-number guest count for a Recipe entry', async () => {
@@ -1527,10 +1581,12 @@ describe('first-run experience', () => {
     await user.click(screen.getByRole('button', { name: 'Add Course' }))
     await user.type(screen.getByRole('textbox', { name: 'Course name' }), 'Main')
 
-    const course = screen.getByRole('group', { name: 'Course name' })
-    await user.selectOptions(within(course).getByRole('combobox', { name: 'Recipe' }), '1')
-    await user.click(within(course).getByRole('button', { name: 'Add recipe to Course' }))
-    fireEvent.change(within(course).getByRole('spinbutton', { name: 'Recipe-entry guest count' }), {
+    const course = screen.getByRole('group', { name: 'Main' })
+    const recipeSearch = within(course).getByRole('combobox', { name: 'Choose a recipe' })
+    await user.type(recipeSearch, 'Bread')
+    await user.click(within(course).getByRole('option', { name: 'Bread' }))
+    await user.click(within(course).getByRole('button', { name: 'Add to course' }))
+    fireEvent.change(within(course).getByRole('spinbutton', { name: /Recipe-entry guest count/ }), {
       target: { value: '0' },
     })
     await user.click(screen.getByRole('button', { name: 'Save Event' }))
@@ -1538,13 +1594,15 @@ describe('first-run experience', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Enter a positive whole-number guest count.')
     expect(screen.queryByRole('heading', { name: 'Lunch' })).not.toBeInTheDocument()
 
-    fireEvent.change(within(course).getByRole('spinbutton', { name: 'Recipe-entry guest count' }), {
+    fireEvent.change(within(course).getByRole('spinbutton', { name: /Recipe-entry guest count/ }), {
       target: { value: '3' },
     })
     await user.click(screen.getByRole('button', { name: 'Save Event' }))
 
     expect(await screen.findByRole('heading', { name: 'Lunch' })).toBeVisible()
-    expect(screen.getByRole('list', { name: 'Scaled ingredients' })).toHaveTextContent('3 g')
+    const eventCard = screen.getByRole('heading', { name: 'Lunch' }).closest('article')
+    expect(within(eventCard!).getByText('Bread')).toBeVisible()
+    expect(within(eventCard!).queryByText('Flour')).not.toBeInTheDocument()
   })
 
   it('updates past-dated Events from Recipe edits and blocks invalidating referenced Recipes', async () => {
@@ -1569,11 +1627,11 @@ describe('first-run experience', () => {
     await screen.findByRole('heading', { name: 'Recipes' })
     await user.click(screen.getByRole('button', { name: 'Events' }))
     expect(await screen.findByRole('heading', { name: 'Old dinner' })).toBeVisible()
-    expect(screen.getByRole('list', { name: 'Scaled ingredients' })).toHaveTextContent('4 g')
+    expect(screen.getByRole('heading', { name: 'Old dinner' }).closest('article')).not.toHaveTextContent('Flour')
 
     await user.click(screen.getByRole('button', { name: 'Recipes' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
-    breadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
+    let breadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
     await user.click(within(breadCard).getByRole('button', { name: 'Open recipe details: Bread' }))
     await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Edit recipe' }))
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), {
@@ -1584,11 +1642,11 @@ describe('first-run experience', () => {
 
     await user.click(screen.getByRole('button', { name: 'Events' }))
     expect(await screen.findByRole('heading', { name: 'Old dinner' })).toBeVisible()
-    expect(screen.getByRole('list', { name: 'Scaled ingredients' })).toHaveTextContent('2 g')
+    expect(screen.getByRole('heading', { name: 'Old dinner' }).closest('article')).not.toHaveTextContent('Flour')
 
     await user.click(screen.getByRole('button', { name: 'Recipes' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
-    let breadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
+    breadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
     await user.click(within(breadCard).getByRole('button', { name: 'Open recipe details: Bread' }))
     await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Edit recipe' }))
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), {
@@ -1616,8 +1674,8 @@ describe('first-run experience', () => {
     await user.click(screen.getByRole('button', { name: 'Events' }))
 
     expect(await screen.findByRole('heading', { name: 'Old dinner' })).toBeVisible()
-    expect(screen.getByRole('list', { name: 'Scaled ingredients' })).toHaveTextContent(
-      'Bread flour2 g',
+    expect(screen.getByRole('heading', { name: 'Old dinner' }).closest('article')).not.toHaveTextContent(
+      'Bread flour',
     )
   })
 
