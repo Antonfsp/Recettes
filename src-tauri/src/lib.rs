@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{Manager, State};
@@ -172,6 +172,21 @@ pub struct Recipe {
 pub struct Ingredient {
     pub id: i64,
     pub name: String,
+    pub is_archived: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedRecipe {
+    pub recipe: Recipe,
+    pub reference_count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedIngredient {
+    pub ingredient: Ingredient,
+    pub reference_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -419,16 +434,17 @@ impl RecipeStore {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
 
-        self.connection()?
-            .execute_batch(
-                "
+        let connection = self.connection()?;
+        connection.execute_batch(
+            "
                 CREATE TABLE IF NOT EXISTS recipes (
                     id INTEGER PRIMARY KEY,
                     title TEXT NOT NULL,
                     description TEXT,
                     recipe_yield INTEGER CHECK (recipe_yield IS NULL OR recipe_yield > 0),
                     prep_time_minutes INTEGER CHECK (prep_time_minutes IS NULL OR prep_time_minutes >= 0),
-                    cook_time_minutes INTEGER CHECK (cook_time_minutes IS NULL OR cook_time_minutes >= 0)
+                    cook_time_minutes INTEGER CHECK (cook_time_minutes IS NULL OR cook_time_minutes >= 0),
+                    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))
                 );
                 CREATE TABLE IF NOT EXISTS recipe_steps (
                     recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
@@ -444,7 +460,8 @@ impl RecipeStore {
                 );
                 CREATE TABLE IF NOT EXISTS ingredients (
                     id INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL CHECK (length(trim(name)) > 0)
+                    name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))
                 );
                 CREATE TABLE IF NOT EXISTS recipe_ingredient_lines (
                     id INTEGER PRIMARY KEY,
@@ -465,26 +482,52 @@ impl RecipeStore {
                     UNIQUE (recipe_id, position)
                 );
                 ",
-            )
-            .map_err(|error| error.to_string())
+        ).map_err(|error| error.to_string())?;
+        ensure_archive_column(&connection, "recipes")?;
+        ensure_archive_column(&connection, "ingredients")
     }
 
     pub fn list_ingredients(&self) -> Result<Vec<Ingredient>, String> {
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare("SELECT id, name FROM ingredients ORDER BY name COLLATE NOCASE, name")
+            .prepare("SELECT id, name, archived FROM ingredients WHERE archived = 0 ORDER BY name COLLATE NOCASE, name")
             .map_err(|error| error.to_string())?;
         let ingredients = statement
             .query_map([], |row| {
                 Ok(Ingredient {
                     id: row.get(0)?,
                     name: row.get(1)?,
+                    is_archived: row.get(2)?,
                 })
             })
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
         Ok(ingredients)
+    }
+
+    pub fn list_archived_ingredients(&self) -> Result<Vec<ArchivedIngredient>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT i.id, i.name, COUNT(lines.id)
+             FROM ingredients i
+             LEFT JOIN recipe_ingredient_lines lines ON lines.ingredient_id = i.id
+             WHERE i.archived = 1
+             GROUP BY i.id
+             ORDER BY i.name COLLATE NOCASE, i.name",
+        ).map_err(|error| error.to_string())?;
+        let rows = statement.query_map([], |row| {
+            Ok(ArchivedIngredient {
+                ingredient: Ingredient {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    is_archived: true,
+                },
+                reference_count: row.get(2)?,
+            })
+        }).map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
     }
 
     pub fn create_ingredient(&self, name: &str) -> Result<Ingredient, String> {
@@ -499,6 +542,7 @@ impl RecipeStore {
         Ok(Ingredient {
             id: connection.last_insert_rowid(),
             name: name.to_owned(),
+            is_archived: false,
         })
     }
 
@@ -520,16 +564,25 @@ impl RecipeStore {
         Ok(Ingredient {
             id,
             name: name.to_owned(),
+            is_archived: false,
         })
     }
 
     pub fn list(&self, query: Option<&str>) -> Result<Vec<Recipe>, String> {
+        self.list_by_archive_status(query, false)
+    }
+
+    fn list_by_archive_status(
+        &self,
+        query: Option<&str>,
+        archived: bool,
+    ) -> Result<Vec<Recipe>, String> {
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare("SELECT id FROM recipes")
+            .prepare("SELECT id FROM recipes WHERE archived = ?1")
             .map_err(|error| error.to_string())?;
         let ids = statement
-            .query_map([], |row| row.get::<_, i64>(0))
+            .query_map([archived], |row| row.get::<_, i64>(0))
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
@@ -567,6 +620,116 @@ impl RecipeStore {
         }
 
         Ok(recipes)
+    }
+
+    pub fn list_archived_recipes(
+        &self,
+        query: Option<&str>,
+    ) -> Result<Vec<ArchivedRecipe>, String> {
+        let recipes = self.list_by_archive_status(query, true)?;
+        let connection = self.connection()?;
+        recipes
+            .into_iter()
+            .map(|recipe| {
+                let reference_count: usize = connection.query_row(
+                    "SELECT COUNT(*) FROM event_recipe_entries WHERE recipe_id = ?1",
+                    [recipe.id],
+                    |row| row.get(0),
+                ).map_err(|error| error.to_string())?;
+                Ok(ArchivedRecipe { recipe, reference_count })
+            })
+            .collect()
+    }
+
+    pub fn archive_recipe(&self, id: i64) -> Result<Recipe, String> {
+        self.update_archive_status("recipes", id, true)?;
+        Self::load(&self.connection()?, id)
+    }
+
+    pub fn restore_recipe(&self, id: i64) -> Result<Recipe, String> {
+        self.update_archive_status("recipes", id, false)?;
+        Self::load(&self.connection()?, id)
+    }
+
+    pub fn delete_archived_recipe(&self, id: i64) -> Result<(), String> {
+        self.delete_archived_item(
+            "recipes",
+            id,
+            "SELECT COUNT(*) FROM event_recipe_entries WHERE recipe_id = ?1",
+        )
+    }
+
+    pub fn archive_ingredient(&self, id: i64) -> Result<Ingredient, String> {
+        self.update_archive_status("ingredients", id, true)?;
+        self.load_ingredient(id)
+    }
+
+    pub fn restore_ingredient(&self, id: i64) -> Result<Ingredient, String> {
+        self.update_archive_status("ingredients", id, false)?;
+        self.load_ingredient(id)
+    }
+
+    pub fn delete_archived_ingredient(&self, id: i64) -> Result<(), String> {
+        self.delete_archived_item(
+            "ingredients",
+            id,
+            "SELECT COUNT(*) FROM recipe_ingredient_lines WHERE ingredient_id = ?1",
+        )
+    }
+
+    fn update_archive_status(&self, table: &str, id: i64, archived: bool) -> Result<(), String> {
+        let connection = self.connection()?;
+        let changed = connection.execute(
+            &format!("UPDATE {table} SET archived = ?1 WHERE id = ?2"),
+            params![archived, id],
+        ).map_err(|error| error.to_string())?;
+        if changed == 0 {
+            return Err("Catalog item not found.".into());
+        }
+        Ok(())
+    }
+
+    fn delete_archived_item(
+        &self,
+        table: &str,
+        id: i64,
+        reference_query: &str,
+    ) -> Result<(), String> {
+        let mut connection = self.connection()?;
+        connection.execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(|error| error.to_string())?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let archived: Option<bool> = transaction.query_row(
+            &format!("SELECT archived FROM {table} WHERE id = ?1"),
+            [id],
+            |row| row.get(0),
+        ).optional().map_err(|error| error.to_string())?;
+        let archived = archived.ok_or("Catalog item not found.")?;
+        if !archived {
+            return Err("Only archived catalog items can be permanently deleted.".into());
+        }
+        let references: usize = transaction.query_row(reference_query, [id], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        if references > 0 {
+            return Err("Catalog item is still referenced.".into());
+        }
+        transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
+            .map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    fn load_ingredient(&self, id: i64) -> Result<Ingredient, String> {
+        self.connection()?.query_row(
+            "SELECT id, name, archived FROM ingredients WHERE id = ?1",
+            [id],
+            |row| Ok(Ingredient {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                is_archived: row.get(2)?,
+            }),
+        ).map_err(|error| error.to_string())
     }
 
     fn search_rank(recipe: &Recipe, terms: &[String]) -> Option<u8> {
@@ -788,7 +951,7 @@ impl RecipeStore {
     ) -> Result<Vec<RecipeIngredientLine>, String> {
         let mut statement = connection
             .prepare(
-                "SELECT l.position, i.id, i.name, l.quantity, l.qualitative_amount,
+                "SELECT l.position, i.id, i.name, i.archived, l.quantity, l.qualitative_amount,
                         l.unit_kind, l.unit_value
                  FROM recipe_ingredient_lines l
                  JOIN ingredients i ON i.id = l.ingredient_id
@@ -801,10 +964,11 @@ impl RecipeStore {
                     row.get::<_, usize>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, bool>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(|error| error.to_string())?
@@ -813,7 +977,7 @@ impl RecipeStore {
 
         rows.into_iter()
             .map(
-                |(position, ingredient_id, name, quantity, qualitative_amount, kind, value)| {
+                |(position, ingredient_id, name, is_archived, quantity, qualitative_amount, kind, value)| {
                     let unit = match (kind, value) {
                         (Some(kind), Some(value)) => Some(IngredientUnit {
                             kind: IngredientUnitKind::from_str(&kind)?,
@@ -827,6 +991,7 @@ impl RecipeStore {
                         ingredient: Ingredient {
                             id: ingredient_id,
                             name,
+                            is_archived,
                         },
                         quantity,
                         qualitative_amount,
@@ -1224,6 +1389,26 @@ impl EventStore {
             .map_err(|error| error.to_string())?;
         Ok(connection)
     }
+}
+
+fn ensure_archive_column(connection: &Connection, table: &str) -> Result<(), String> {
+    let mut statement = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|error| error.to_string())?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    if !columns.iter().any(|column| column == "archived") {
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0
+                 CHECK (archived IN (0, 1))"
+            ))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 struct ValidatedIngredientLine {
@@ -1641,8 +1826,31 @@ fn list_recipes(
 }
 
 #[tauri::command]
+fn list_archived_recipes(
+    query: Option<String>,
+    store: State<'_, RecipeStore>,
+) -> Result<Vec<ArchivedRecipe>, String> {
+    store.list_archived_recipes(query.as_deref())
+}
+
+#[tauri::command]
 fn save_recipe(recipe: RecipeInput, store: State<'_, RecipeStore>) -> Result<Recipe, String> {
     store.save(recipe)
+}
+
+#[tauri::command]
+fn archive_recipe(id: i64, store: State<'_, RecipeStore>) -> Result<Recipe, String> {
+    store.archive_recipe(id)
+}
+
+#[tauri::command]
+fn restore_recipe(id: i64, store: State<'_, RecipeStore>) -> Result<Recipe, String> {
+    store.restore_recipe(id)
+}
+
+#[tauri::command]
+fn delete_archived_recipe(id: i64, store: State<'_, RecipeStore>) -> Result<(), String> {
+    store.delete_archived_recipe(id)
 }
 
 #[tauri::command]
@@ -1651,8 +1859,30 @@ fn list_ingredients(store: State<'_, RecipeStore>) -> Result<Vec<Ingredient>, St
 }
 
 #[tauri::command]
+fn list_archived_ingredients(
+    store: State<'_, RecipeStore>,
+) -> Result<Vec<ArchivedIngredient>, String> {
+    store.list_archived_ingredients()
+}
+
+#[tauri::command]
 fn create_ingredient(name: String, store: State<'_, RecipeStore>) -> Result<Ingredient, String> {
     store.create_ingredient(&name)
+}
+
+#[tauri::command]
+fn archive_ingredient(id: i64, store: State<'_, RecipeStore>) -> Result<Ingredient, String> {
+    store.archive_ingredient(id)
+}
+
+#[tauri::command]
+fn restore_ingredient(id: i64, store: State<'_, RecipeStore>) -> Result<Ingredient, String> {
+    store.restore_ingredient(id)
+}
+
+#[tauri::command]
+fn delete_archived_ingredient(id: i64, store: State<'_, RecipeStore>) -> Result<(), String> {
+    store.delete_archived_ingredient(id)
 }
 
 #[tauri::command]
@@ -2131,9 +2361,17 @@ pub fn run() {
             load_settings,
             save_settings,
             list_recipes,
+            list_archived_recipes,
             save_recipe,
+            archive_recipe,
+            restore_recipe,
+            delete_archived_recipe,
             list_ingredients,
+            list_archived_ingredients,
             create_ingredient,
+            archive_ingredient,
+            restore_ingredient,
+            delete_archived_ingredient,
             rename_ingredient,
             list_events,
             save_event,
@@ -2985,6 +3223,159 @@ mod tests {
 
         let all_recipes = reopened_store.list(None).expect("list recipes");
         assert_eq!(all_recipes.len(), 2);
+    }
+
+    #[test]
+    fn archived_catalog_items_stay_referenced_restore_and_delete_only_when_unused() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = store.create_ingredient("Flour").expect("create ingredient");
+        let recipe = store
+            .save(RecipeInput {
+                id: None,
+                title: "Bread".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![RecipeIngredientLineInput {
+                    ingredient_id: flour.id,
+                    quantity: Some("1".into()),
+                    qualitative_amount: None,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::Mass,
+                        value: "kg".into(),
+                    }),
+                }],
+            })
+            .expect("save recipe");
+        let event = event_store
+            .save(EventInput {
+                id: None,
+                name: "Dinner".into(),
+                guest_count: 8,
+                meal_services: vec![MealServiceInput {
+                    id: None,
+                    name: "Supper".into(),
+                    date_time: None,
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Main".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![EventRecipeEntryInput {
+                            id: None,
+                            recipe_id: recipe.id,
+                            guest_count: None,
+                            position: 0,
+                        }],
+                    }],
+                }],
+            })
+            .expect("save Event");
+
+        assert!(store.delete_archived_recipe(recipe.id).is_err());
+        store.archive_recipe(recipe.id).expect("archive Recipe");
+        assert!(store.list(Some("Bread")).expect("search active Recipes").is_empty());
+        let archived_recipes = store.list_archived_recipes(Some("Bread")).expect("list archived Recipes");
+        assert_eq!(archived_recipes.len(), 1);
+        assert_eq!(archived_recipes[0].recipe.id, recipe.id);
+        assert_eq!(archived_recipes[0].reference_count, 1);
+        assert!(store.delete_archived_recipe(recipe.id).is_err());
+        let event_after_archive = event_store.list().expect("load existing Event");
+        assert_eq!(event_after_archive[0].id, event.id);
+        assert_eq!(event_after_archive[0].meal_services[0].courses[0].entries[0].recipe_title, "Bread");
+
+        store.restore_recipe(recipe.id).expect("restore Recipe");
+        assert_eq!(store.list(None).expect("list restored Recipes").len(), 1);
+        assert!(store.list_archived_recipes(None).expect("list archived Recipes").is_empty());
+
+        store.archive_ingredient(flour.id).expect("archive Ingredient");
+        assert!(store.list_ingredients().expect("list active Ingredients").is_empty());
+        let archived_ingredients = store.list_archived_ingredients().expect("list archived Ingredients");
+        assert_eq!(archived_ingredients.len(), 1);
+        assert_eq!(archived_ingredients[0].ingredient.id, flour.id);
+        assert_eq!(archived_ingredients[0].reference_count, 1);
+        assert!(store.delete_archived_ingredient(flour.id).is_err());
+        let recipe_after_archive = store.list(None).expect("load Recipe with archived Ingredient");
+        assert_eq!(recipe_after_archive[0].ingredient_lines[0].ingredient.name, "Flour");
+        assert_eq!(
+            event_store.list().expect("load Event with archived Ingredient")[0]
+                .meal_services[0].courses[0].entries[0].ingredient_lines[0].ingredient.name,
+            "Flour",
+        );
+
+        store.restore_ingredient(flour.id).expect("restore Ingredient");
+        assert_eq!(store.list_ingredients().expect("list restored Ingredients"), [flour]);
+
+        let unused = store.create_ingredient("Unused").expect("create unused Ingredient");
+        store.archive_ingredient(unused.id).expect("archive unused Ingredient");
+        store.delete_archived_ingredient(unused.id).expect("delete archived unused Ingredient");
+        assert!(store.list_archived_ingredients().expect("list archived Ingredients").is_empty());
+
+        let unused_recipe = store
+            .save(RecipeInput {
+                id: None,
+                title: "Unused recipe".into(),
+                description: None,
+                recipe_yield: None,
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec!["Remove with the archived Recipe".into()],
+                tags: vec![],
+                ingredient_lines: vec![],
+            })
+            .expect("save unused Recipe");
+        store.archive_recipe(unused_recipe.id).expect("archive unused Recipe");
+        store.delete_archived_recipe(unused_recipe.id).expect("delete archived unused Recipe");
+        let connection = store.connection().expect("reopen catalog database");
+        let remaining_steps: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM recipe_steps WHERE recipe_id = ?1",
+            [unused_recipe.id],
+            |row| row.get(0),
+        ).expect("check deleted Recipe details");
+        assert_eq!(remaining_steps, 0);
+    }
+
+    #[test]
+    fn existing_catalog_databases_gain_default_active_archive_columns() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let connection = Connection::open(&database_path).expect("open legacy database");
+        connection.execute_batch(
+            "CREATE TABLE recipes (
+                 id INTEGER PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 description TEXT,
+                 recipe_yield INTEGER,
+                 prep_time_minutes INTEGER,
+                 cook_time_minutes INTEGER
+             );
+             CREATE TABLE ingredients (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             INSERT INTO recipes (id, title) VALUES (1, 'Legacy bread');
+             INSERT INTO ingredients (id, name) VALUES (1, 'Legacy flour');",
+        ).expect("create legacy catalog schema");
+        drop(connection);
+
+        let store = RecipeStore::new(&database_path);
+        store.initialize().expect("migrate catalog schema");
+        EventStore::new(&database_path)
+            .initialize()
+            .expect("initialize event tables");
+
+        assert_eq!(store.list(None).expect("list migrated Recipes")[0].title, "Legacy bread");
+        assert_eq!(store.list_ingredients().expect("list migrated Ingredients")[0].name, "Legacy flour");
+        assert!(store.list_archived_recipes(None).expect("list archived Recipes").is_empty());
+        assert!(store.list_archived_ingredients().expect("list archived Ingredients").is_empty());
     }
 
     #[test]

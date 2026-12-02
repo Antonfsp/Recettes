@@ -5,7 +5,7 @@ import './App.css'
 
 type Language = 'en' | 'fr'
 type Theme = 'system' | 'light' | 'dark'
-type Screen = 'recipes' | 'ingredients' | 'events' | 'settings' | 'new-recipe' | 'new-event'
+type Screen = 'recipes' | 'ingredients' | 'events' | 'archived' | 'settings' | 'new-recipe' | 'new-event'
 
 type Settings = {
   languagePreference: 'system' | Language
@@ -15,6 +15,7 @@ type Settings = {
 type Ingredient = {
   id: number
   name: string
+  isArchived: boolean
 }
 
 type IngredientUnitKind = 'mass' | 'volume' | 'builtInCount' | 'customCount'
@@ -29,6 +30,8 @@ type RecipeIngredientLineInput = {
   quantity: string | null
   qualitativeAmount: string | null
   unit: IngredientUnit | null
+  ingredientName?: string
+  ingredientArchived?: boolean
 }
 
 type RecipeIngredientLine = RecipeIngredientLineInput & {
@@ -50,6 +53,16 @@ type Recipe = {
   isComplete: boolean
 }
 
+type ArchivedRecipe = {
+  recipe: Recipe
+  referenceCount: number
+}
+
+type ArchivedIngredient = {
+  ingredient: Ingredient
+  referenceCount: number
+}
+
 type RecipeDraft = {
   id: number | null
   title: string
@@ -67,6 +80,7 @@ type EventRecipeEntryInput = {
   recipeId: number | null
   guestCount: string
   position: number
+  recipeTitle?: string
 }
 
 type EventCourse = {
@@ -161,6 +175,7 @@ const copy = {
     recipes: 'Recipes',
     ingredients: 'Ingredients',
     events: 'Events',
+    archived: 'Archived',
     settings: 'Settings',
     emptyTitle: 'Your recipe library starts here',
     emptyDescription:
@@ -269,11 +284,22 @@ const copy = {
     pastEvents: 'Past',
     undatedEvents: 'Undated',
     saveEventError: 'The Event could not be saved.',
+    archiveRecipes: 'Archived Recipes',
+    archiveIngredients: 'Archived Ingredients',
+    archive: 'Archive',
+    restore: 'Restore',
+    deletePermanently: 'Delete permanently',
+    noArchivedItems: 'No archived items.',
+    referencedItem: 'In use; permanent deletion is unavailable.',
+    deleteArchivedConfirmation: 'Permanently delete this archived item? This cannot be undone.',
+    archivedLoadError: 'Archived items could not be loaded.',
+    archivedActionError: 'The archived item could not be updated.',
   },
   fr: {
     recipes: 'Recettes',
     ingredients: 'Ingrédients',
     events: 'Événements',
+    archived: 'Archivées',
     settings: 'Paramètres',
     emptyTitle: 'Votre bibliothèque de recettes commence ici',
     emptyDescription:
@@ -382,6 +408,16 @@ const copy = {
     pastEvents: 'Passés',
     undatedEvents: 'Sans date',
     saveEventError: 'L’événement n’a pas pu être enregistré.',
+    archiveRecipes: 'Recettes archivées',
+    archiveIngredients: 'Ingrédients archivés',
+    archive: 'Archiver',
+    restore: 'Restaurer',
+    deletePermanently: 'Supprimer définitivement',
+    noArchivedItems: 'Aucun élément archivé.',
+    referencedItem: 'Utilisé ; suppression définitive indisponible.',
+    deleteArchivedConfirmation: 'Supprimer définitivement cet élément archivé ? Cette action est irréversible.',
+    archivedLoadError: 'Les éléments archivés n’ont pas pu être chargés.',
+    archivedActionError: 'L’élément archivé n’a pas pu être modifié.',
   },
 } satisfies Record<Language, Record<string, string>>
 
@@ -397,6 +433,8 @@ function App() {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [recipes, setRecipes] = useState<Recipe[]>([])
   const [ingredients, setIngredients] = useState<Ingredient[]>([])
+  const [archivedRecipes, setArchivedRecipes] = useState<ArchivedRecipe[]>([])
+  const [archivedIngredients, setArchivedIngredients] = useState<ArchivedIngredient[]>([])
   const [recipeSearch, setRecipeSearch] = useState('')
   const [recipeDraft, setRecipeDraft] = useState<RecipeDraft | null>(null)
   const [events, setEvents] = useState<EventPlan[]>([])
@@ -407,6 +445,7 @@ function App() {
   const [editingIngredientId, setEditingIngredientId] = useState<number | null>(null)
   const [editingIngredientName, setEditingIngredientName] = useState('')
   const [ingredientError, setIngredientError] = useState<string | null>(null)
+  const [archivedError, setArchivedError] = useState<string | null>(null)
   const [savingRecipe, setSavingRecipe] = useState(false)
   const [activeScreen, setActiveScreen] = useState<Screen>('recipes')
   const [systemDark, setSystemDark] = useState(false)
@@ -473,6 +512,28 @@ function App() {
   }, [activeScreen])
 
   useEffect(() => {
+    if (activeScreen !== 'archived') return
+    let active = true
+    Promise.all([
+      invoke<ArchivedRecipe[]>('list_archived_recipes', { query: null }),
+      invoke<ArchivedIngredient[]>('list_archived_ingredients'),
+    ])
+      .then(([loadedRecipes, loadedIngredients]) => {
+        if (active) {
+          setArchivedRecipes(loadedRecipes)
+          setArchivedIngredients(loadedIngredients)
+          setArchivedError(null)
+        }
+      })
+      .catch(() => {
+        if (active) setArchivedError(copy[getSystemLanguage()].archivedLoadError)
+      })
+    return () => {
+      active = false
+    }
+  }, [activeScreen])
+
+  useEffect(() => {
     const preference = window.matchMedia('(prefers-color-scheme: dark)')
     const updateSystemTheme = () => setSystemDark(preference.matches)
     updateSystemTheme()
@@ -514,6 +575,8 @@ function App() {
             quantity: line.quantity,
             qualitativeAmount: line.qualitativeAmount,
             unit: line.unit,
+            ingredientName: line.ingredient.name,
+            ingredientArchived: line.ingredient.isArchived,
           })),
         }
       : {
@@ -551,6 +614,10 @@ function App() {
           cookTimeMinutes: optionalNumber(recipeDraft.cookTimeMinutes),
           steps: recipeDraft.steps.split('\n').map((step) => step.trim()).filter(Boolean),
           tags: recipeDraft.tags.split(',').map((tag) => tag.trim()).filter(Boolean),
+          ingredientLines: recipeDraft.ingredientLines.map(
+            ({ ingredientName: _ingredientName, ingredientArchived: _ingredientArchived, ...line }) =>
+              line,
+          ),
         },
       })
       setRecipes((current) => {
@@ -594,6 +661,7 @@ function App() {
                 recipeId: entry.recipeId,
                 guestCount: entry.guestCount?.toString() ?? '',
                 position: entry.position,
+                recipeTitle: entry.recipeTitle,
               })),
             })),
           })),
@@ -742,6 +810,81 @@ function App() {
     }
   }
 
+  async function archiveRecipe(id: number) {
+    setArchivedError(null)
+    try {
+      await invoke('archive_recipe', { id })
+      setRecipes((current) => current.filter((recipe) => recipe.id !== id))
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
+  async function archiveIngredient(id: number) {
+    setArchivedError(null)
+    try {
+      await invoke('archive_ingredient', { id })
+      setIngredients((current) => current.filter((ingredient) => ingredient.id !== id))
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
+  async function restoreRecipe(item: ArchivedRecipe) {
+    setArchivedError(null)
+    try {
+      await invoke<Recipe>('restore_recipe', { id: item.recipe.id })
+      setArchivedRecipes((current) => current.filter(({ recipe }) => recipe.id !== item.recipe.id))
+      const loadedRecipes = await invoke<Recipe[]>('list_recipes', {
+        query: recipeSearch.trim() || null,
+      })
+      setRecipes(loadedRecipes)
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
+  async function restoreIngredient(item: ArchivedIngredient) {
+    setArchivedError(null)
+    try {
+      const ingredient = await invoke<Ingredient>('restore_ingredient', { id: item.ingredient.id })
+      setArchivedIngredients((current) =>
+        current.filter(({ ingredient: archived }) => archived.id !== item.ingredient.id),
+      )
+      setIngredients((current) =>
+        [...current, ingredient].sort((left, right) =>
+          left.name.localeCompare(right.name, language, { sensitivity: 'base' }),
+        ),
+      )
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
+  async function deleteArchivedRecipe(item: ArchivedRecipe) {
+    if (item.referenceCount > 0 || !window.confirm(text.deleteArchivedConfirmation)) return
+    setArchivedError(null)
+    try {
+      await invoke('delete_archived_recipe', { id: item.recipe.id })
+      setArchivedRecipes((current) => current.filter(({ recipe }) => recipe.id !== item.recipe.id))
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
+  async function deleteArchivedIngredient(item: ArchivedIngredient) {
+    if (item.referenceCount > 0 || !window.confirm(text.deleteArchivedConfirmation)) return
+    setArchivedError(null)
+    try {
+      await invoke('delete_archived_ingredient', { id: item.ingredient.id })
+      setArchivedIngredients((current) =>
+        current.filter(({ ingredient }) => ingredient.id !== item.ingredient.id),
+      )
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
   useEffect(() => {
     document.documentElement.lang = language
     document.documentElement.dataset.theme = theme
@@ -787,6 +930,14 @@ function App() {
           >
             {text.events}
           </button>
+          <button
+            type="button"
+            className={activeScreen === 'archived' ? 'nav-item active' : 'nav-item'}
+            aria-current={activeScreen === 'archived' ? 'page' : undefined}
+            onClick={() => setActiveScreen('archived')}
+          >
+            {text.archived}
+          </button>
         </nav>
         <button
           type="button"
@@ -806,6 +957,7 @@ function App() {
               <p className="eyebrow">{language === 'fr' ? 'VOTRE COLLECTION' : 'YOUR COLLECTION'}</p>
               <h1 id="page-title">{text.recipes}</h1>
             </div>
+            {archivedError && <p className="recipe-error" role="alert">{archivedError}</p>}
             {recipes.length === 0 && (
             <div className="welcome-card">
               <div className="welcome-mark" aria-hidden="true">R</div>
@@ -838,6 +990,7 @@ function App() {
                 onSearchChange={setRecipeSearch}
                 onAdd={() => openRecipeForm()}
                 onEdit={openRecipeForm}
+                onArchive={archiveRecipe}
                 onExport={async (recipe) => {
                   const outputPath = await save({
                     defaultPath: `${recipe.title}.pdf`,
@@ -965,6 +1118,7 @@ function App() {
               <p className="eyebrow">{language === 'fr' ? 'CATALOGUE' : 'CATALOG'}</p>
               <h1 id="page-title">{text.ingredients}</h1>
             </div>
+            {archivedError && <p className="recipe-error" role="alert">{archivedError}</p>}
             <form className="ingredient-create-form" onSubmit={handleAddIngredient}>
               <label>
                 <span>{text.newIngredientName}</span>
@@ -1013,11 +1167,93 @@ function App() {
                       >
                         {text.renameIngredient} {ingredient.name}
                       </button>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`${text.archive} ${ingredient.name}`}
+                        onClick={() => archiveIngredient(ingredient.id)}
+                      >
+                        {text.archive}
+                      </button>
                     </>
                   )}
                 </li>
               ))}
             </ul>
+          </section>
+        )}
+
+        {activeScreen === 'archived' && (
+          <section aria-labelledby="page-title">
+            <div className="page-heading">
+              <p className="eyebrow">{text.archived}</p>
+              <h1 id="page-title">{text.archived}</h1>
+            </div>
+            {archivedError && <p className="recipe-error" role="alert">{archivedError}</p>}
+            <section aria-labelledby="archived-recipes-heading">
+              <h2 id="archived-recipes-heading">{text.archiveRecipes}</h2>
+              {archivedRecipes.length === 0 ? (
+                <p>{text.noArchivedItems}</p>
+              ) : (
+                <ul className="ingredient-catalog">
+                  {archivedRecipes.map((item) => (
+                    <li key={item.recipe.id}>
+                      <span>{item.recipe.title}</span>
+                      {item.referenceCount > 0 && <span>{text.referencedItem}</span>}
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`${text.restore} ${item.recipe.title}`}
+                        onClick={() => restoreRecipe(item)}
+                      >
+                        {text.restore}
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`${text.deletePermanently} ${item.recipe.title}`}
+                        disabled={item.referenceCount > 0}
+                        onClick={() => deleteArchivedRecipe(item)}
+                      >
+                        {text.deletePermanently}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+            <section aria-labelledby="archived-ingredients-heading">
+              <h2 id="archived-ingredients-heading">{text.archiveIngredients}</h2>
+              {archivedIngredients.length === 0 ? (
+                <p>{text.noArchivedItems}</p>
+              ) : (
+                <ul className="ingredient-catalog">
+                  {archivedIngredients.map((item) => (
+                    <li key={item.ingredient.id}>
+                      <span>{item.ingredient.name}</span>
+                      {item.referenceCount > 0 && <span>{text.referencedItem}</span>}
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`${text.restore} ${item.ingredient.name}`}
+                        onClick={() => restoreIngredient(item)}
+                      >
+                        {text.restore}
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`${text.deletePermanently} ${item.ingredient.name}`}
+                        disabled={item.referenceCount > 0}
+                        onClick={() => deleteArchivedIngredient(item)}
+                      >
+                        {text.deletePermanently}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
           </section>
         )}
 
@@ -1567,6 +1803,7 @@ function RecipeList({
   onSearchChange,
   onAdd,
   onEdit,
+  onArchive,
   onExport,
 }: {
   recipes: Recipe[]
@@ -1576,6 +1813,7 @@ function RecipeList({
   onSearchChange: (value: string) => void
   onAdd: () => void
   onEdit: (recipe?: Recipe) => void
+  onArchive: (id: number) => void
   onExport: (recipe: Recipe) => void
 }) {
   return (
@@ -1609,6 +1847,14 @@ function RecipeList({
                 </div>
                 <button type="button" className="button button-secondary" onClick={() => onEdit(recipe)}>
                   {text.editRecipe}
+                </button>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  aria-label={`${text.archive} ${recipe.title}`}
+                  onClick={() => onArchive(recipe.id)}
+                >
+                  {text.archive}
                 </button>
                 {recipe.isComplete && (
                   <button type="button" className="button button-secondary" onClick={() => onExport(recipe)}>
@@ -1707,7 +1953,9 @@ function EventCourseEntries({
       <ol className="event-recipe-entries" aria-label={text.recipeEntries}>
         {entries.map((entry, index) => (
           <li key={entry.id ?? `new-${index}`}>
-            <strong>{recipes.find((recipe) => recipe.id === entry.recipeId)?.title ?? text.recipe}</strong>
+            <strong>
+              {recipes.find((recipe) => recipe.id === entry.recipeId)?.title ?? entry.recipeTitle ?? text.recipe}
+            </strong>
             <label>
               <span>{text.recipeEntryGuestCount}</span>
               <input
@@ -1837,10 +2085,19 @@ function RecipeIngredientEditor({
   }
 
   function updateLines(line: RecipeIngredientLineInput) {
+    const previousLine = editingLineIndex === null ? undefined : lines[editingLineIndex]
+    const activeIngredient = ingredients.find((ingredient) => ingredient.id === line.ingredientId)
+    const updatedLine = {
+      ...line,
+      ingredientName: activeIngredient?.name
+        ?? (previousLine?.ingredientId === line.ingredientId ? previousLine.ingredientName : undefined),
+      ingredientArchived: activeIngredient?.isArchived
+        ?? (previousLine?.ingredientId === line.ingredientId ? previousLine.ingredientArchived : false),
+    }
     if (editingLineIndex === null) {
-      onLinesChange([...lines, line])
+      onLinesChange([...lines, updatedLine])
     } else {
-      onLinesChange(lines.map((current, index) => index === editingLineIndex ? line : current))
+      onLinesChange(lines.map((current, index) => index === editingLineIndex ? updatedLine : current))
       setEditingLineIndex(null)
     }
   }
@@ -1877,7 +2134,11 @@ function RecipeIngredientEditor({
           const preview: RecipeIngredientLine = {
             ...line,
             position: index,
-            ingredient: ingredient ?? { id: line.ingredientId, name: '' },
+            ingredient: ingredient ?? {
+              id: line.ingredientId,
+              name: line.ingredientName ?? '',
+              isArchived: line.ingredientArchived ?? false,
+            },
           }
           return (
             <li key={`${line.ingredientId}-${index}`}>
@@ -1937,6 +2198,11 @@ function RecipeIngredientEditor({
             onChange={(event) => setSelectedIngredientId(event.target.value)}
           >
             <option value="">{text.chooseIngredient}</option>
+            {editingLineIndex !== null && lines[editingLineIndex]?.ingredientArchived && (
+              <option value={lines[editingLineIndex].ingredientId} disabled>
+                {lines[editingLineIndex].ingredientName} ({text.archived})
+              </option>
+            )}
             {ingredients.map((ingredient) => (
               <option key={ingredient.id} value={ingredient.id}>{ingredient.name}</option>
             ))}

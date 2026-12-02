@@ -23,6 +23,7 @@ type Settings = {
 type Ingredient = {
   id: number
   name: string
+  isArchived: boolean
 }
 
 type IngredientUnit = {
@@ -83,7 +84,8 @@ function installTemporarySettingsDatabase() {
       description TEXT,
       recipe_yield INTEGER,
       prep_time_minutes INTEGER,
-      cook_time_minutes INTEGER
+      cook_time_minutes INTEGER,
+      archived INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE recipe_steps (
       recipe_id INTEGER NOT NULL,
@@ -99,7 +101,8 @@ function installTemporarySettingsDatabase() {
     );
     CREATE TABLE ingredients (
       id INTEGER PRIMARY KEY,
-      name TEXT NOT NULL
+      name TEXT NOT NULL,
+      archived INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE recipe_ingredient_lines (
       recipe_id INTEGER NOT NULL,
@@ -181,7 +184,7 @@ function loadEventEntries(courseId: number, courseGuestCount: number) {
       throw new Error('Linked Recipe is incomplete.')
     }
     const ingredientLines = database.prepare(
-      `SELECT l.position, i.id, i.name, l.quantity,
+      `SELECT l.position, i.id, i.name, i.archived AS isArchived, l.quantity,
               l.qualitative_amount AS qualitativeAmount,
               l.unit_kind AS unitKind, l.unit_value AS unitValue
        FROM recipe_ingredient_lines l
@@ -191,6 +194,7 @@ function loadEventEntries(courseId: number, courseGuestCount: number) {
       position: number
       id: number
       name: string
+      isArchived: number
       quantity: string | null
       qualitativeAmount: string | null
       unitKind: string | null
@@ -205,7 +209,7 @@ function loadEventEntries(courseId: number, courseGuestCount: number) {
       position: entry.position,
       ingredientLines: ingredientLines.map((line) => ({
         position: line.position,
-        ingredient: { id: line.id, name: line.name },
+        ingredient: { id: line.id, name: line.name, isArchived: line.isArchived === 1 },
         displayQuantity: line.quantity === null
           ? null
           : scaleQuantityForDisplay(line.quantity, recipeYield, effectiveGuestCount),
@@ -246,7 +250,7 @@ function loadRecipe(id: number): Recipe {
     'SELECT text FROM recipe_tags WHERE recipe_id = ? ORDER BY position',
   ).all(id) as { text: string }[]
   const ingredientLines = database.prepare(
-    `SELECT l.position, i.id, i.name, l.quantity,
+    `SELECT l.position, i.id, i.name, i.archived AS isArchived, l.quantity,
             l.qualitative_amount AS qualitativeAmount,
             l.unit_kind AS unitKind, l.unit_value AS unitValue
      FROM recipe_ingredient_lines l
@@ -256,6 +260,7 @@ function loadRecipe(id: number): Recipe {
     position: number
     id: number
     name: string
+    isArchived: number
     quantity: string | null
     qualitativeAmount: string | null
     unitKind: string | null
@@ -264,7 +269,7 @@ function loadRecipe(id: number): Recipe {
 
   const lines = ingredientLines.map((line) => ({
     position: line.position,
-    ingredient: { id: line.id, name: line.name },
+    ingredient: { id: line.id, name: line.name, isArchived: line.isArchived === 1 },
     quantity: line.quantity,
     qualitativeAmount: line.qualitativeAmount,
     unit: line.unitKind && line.unitValue
@@ -439,7 +444,7 @@ function installTauriSettingsBridge() {
     }
 
     if (command === 'list_recipes') {
-      const recipes = database.prepare('SELECT id FROM recipes').all() as { id: number }[]
+      const recipes = database.prepare('SELECT id FROM recipes WHERE archived = 0').all() as { id: number }[]
       const allRecipes = recipes.map(({ id }) => loadRecipe(id))
       const { query } = (args ?? {}) as { query: string | null }
       if (!query?.trim()) return allRecipes
@@ -458,6 +463,40 @@ function installTauriSettingsBridge() {
           left.rank! - right.rank! || left.recipe.title.localeCompare(right.recipe.title),
         )
         .map(({ recipe }) => recipe)
+    }
+
+    if (command === 'list_archived_recipes') {
+      const { query } = (args ?? {}) as { query: string | null }
+      const recipes = database.prepare('SELECT id FROM recipes WHERE archived = 1').all() as { id: number }[]
+      return recipes.map(({ id }) => {
+        const referenceRow = database.prepare(
+          'SELECT COUNT(*) AS count FROM event_recipe_entries WHERE recipe_id = ?',
+        ).get(id) as { count: number }
+        return {
+          recipe: loadRecipe(id),
+          referenceCount: referenceRow.count,
+        }
+      }).filter(({ recipe }) => !query?.trim() || recipe.title.toLowerCase().includes(query.toLowerCase()))
+    }
+
+    if (command === 'archive_recipe' || command === 'restore_recipe') {
+      const { id } = args as { id: number }
+      database.prepare('UPDATE recipes SET archived = ? WHERE id = ?')
+        .run(command === 'archive_recipe' ? 1 : 0, id)
+      return loadRecipe(id)
+    }
+
+    if (command === 'delete_archived_recipe') {
+      const { id } = args as { id: number }
+      const recipe = database.prepare('SELECT archived FROM recipes WHERE id = ?').get(id) as { archived: number }
+      const references = database.prepare(
+        'SELECT COUNT(*) AS count FROM event_recipe_entries WHERE recipe_id = ?',
+      ).get(id) as { count: number }
+      if (!recipe || recipe.archived !== 1 || references.count > 0) {
+        throw new Error('Recipe cannot be permanently deleted.')
+      }
+      database.prepare('DELETE FROM recipes WHERE id = ?').run(id)
+      return undefined
     }
 
     if (command === 'save_recipe') {
@@ -517,7 +556,20 @@ function installTauriSettingsBridge() {
     }
 
     if (command === 'list_ingredients') {
-      return database.prepare('SELECT id, name FROM ingredients ORDER BY name COLLATE NOCASE').all()
+      return database.prepare(
+        'SELECT id, name, archived = 1 AS isArchived FROM ingredients WHERE archived = 0 ORDER BY name COLLATE NOCASE',
+      ).all()
+    }
+
+    if (command === 'list_archived_ingredients') {
+      return database.prepare(
+        `SELECT i.id, i.name, 1 AS isArchived,
+                (SELECT COUNT(*) FROM recipe_ingredient_lines l WHERE l.ingredient_id = i.id) AS referenceCount
+         FROM ingredients i WHERE archived = 1 ORDER BY name COLLATE NOCASE`,
+      ).all().map((row: any) => ({
+        ingredient: { id: row.id, name: row.name, isArchived: Boolean(row.isArchived) },
+        referenceCount: row.referenceCount,
+      }))
     }
 
     if (command === 'list_events') {
@@ -585,13 +637,35 @@ function installTauriSettingsBridge() {
     if (command === 'create_ingredient') {
       const { name } = args as { name: string }
       const result = database.prepare('INSERT INTO ingredients (name) VALUES (?)').run(name.trim())
-      return { id: Number(result.lastInsertRowid), name: name.trim() }
+      return { id: Number(result.lastInsertRowid), name: name.trim(), isArchived: false }
     }
 
     if (command === 'rename_ingredient') {
       const { id, name } = args as { id: number; name: string }
       database.prepare('UPDATE ingredients SET name = ? WHERE id = ?').run(name.trim(), id)
-      return { id, name: name.trim() }
+      return { id, name: name.trim(), isArchived: false }
+    }
+
+    if (command === 'archive_ingredient' || command === 'restore_ingredient') {
+      const { id } = args as { id: number }
+      database.prepare('UPDATE ingredients SET archived = ? WHERE id = ?')
+        .run(command === 'archive_ingredient' ? 1 : 0, id)
+      const ingredient = database.prepare('SELECT id, name, archived = 1 AS isArchived FROM ingredients WHERE id = ?')
+        .get(id) as { id: number; name: string; isArchived: number }
+      return { ...ingredient, isArchived: Boolean(ingredient.isArchived) }
+    }
+
+    if (command === 'delete_archived_ingredient') {
+      const { id } = args as { id: number }
+      const ingredient = database.prepare('SELECT archived FROM ingredients WHERE id = ?').get(id) as { archived: number }
+      const references = database.prepare(
+        'SELECT COUNT(*) AS count FROM recipe_ingredient_lines WHERE ingredient_id = ?',
+      ).get(id) as { count: number }
+      if (!ingredient || ingredient.archived !== 1 || references.count > 0) {
+        throw new Error('Ingredient cannot be permanently deleted.')
+      }
+      database.prepare('DELETE FROM ingredients WHERE id = ?').run(id)
+      return undefined
     }
 
     if (command === 'export_recipe_pdf') {
@@ -901,6 +975,100 @@ describe('first-run experience', () => {
       language: 'en',
       outputPath: '/tmp/recipe.pdf',
     })
+  })
+
+  it('archives and restores referenced catalog items without breaking Event or Recipe references', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+      INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Bread', 4);
+      INSERT INTO recipe_ingredient_lines
+        (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+        VALUES (1, 0, 1, '1', 'mass', 'kg');
+      INSERT INTO events (id, name, guest_count) VALUES (1, 'Family dinner', 8);
+      INSERT INTO meal_services (id, event_id, name, guest_count, position) VALUES
+        (1, 1, 'Dinner', NULL, 0);
+      INSERT INTO courses (id, meal_service_id, name, guest_count, position) VALUES
+        (1, 1, 'Main', NULL, 0);
+      INSERT INTO event_recipe_entries (id, course_id, recipe_id, guest_count, position) VALUES
+        (1, 1, 1, NULL, 0);
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Archive Bread' }))
+    expect(screen.queryByRole('heading', { name: 'Bread' })).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+    expect(await screen.findByRole('heading', { name: 'Family dinner' })).toBeVisible()
+    expect(screen.getByText('Bread')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Edit Event' }))
+    const recipeSelect = screen.getByRole('combobox', { name: 'Recipe' })
+    expect(within(recipeSelect).queryByRole('option', { name: 'Bread' })).not.toBeInTheDocument()
+    expect(screen.getByText('Bread')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Save Event' }))
+    expect(await screen.findByRole('heading', { name: 'Family dinner' })).toBeVisible()
+    expect(screen.getByText('Bread')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+    await user.click(screen.getByRole('button', { name: 'Archive Flour' }))
+    expect(screen.queryByText('Flour')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Archived' }))
+    expect(await screen.findByText('Archived Recipes')).toBeVisible()
+    expect(screen.getByText('Bread')).toBeVisible()
+    expect(screen.getByText('Flour')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Delete permanently Bread' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Delete permanently Flour' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Restore Bread' }))
+
+    await user.click(screen.getByRole('button', { name: 'Recipes' }))
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Edit recipe' }))
+    const ingredientSelect = screen.getByRole('combobox', { name: 'Choose an ingredient' })
+    expect(within(ingredientSelect).queryByRole('option', { name: 'Flour' })).not.toBeInTheDocument()
+    expect(screen.getByText('Flour')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Save recipe' }))
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Archived' }))
+    expect(await screen.findByText('Archived Ingredients')).toBeVisible()
+    expect(screen.getByText('Flour')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Restore Flour' }))
+    await user.click(screen.getByRole('button', { name: 'Recipes' }))
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+    expect(await screen.findByText('Flour')).toBeVisible()
+  })
+
+  it('permanently deletes only unreferenced archived Recipes and Ingredients', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO recipes (id, title) VALUES (1, 'Old soup');
+      INSERT INTO ingredients (id, name) VALUES (1, 'Old spice');
+    `)
+
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Archive Old soup' }))
+    await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+    await user.click(screen.getByRole('button', { name: 'Archive Old spice' }))
+    await user.click(screen.getByRole('button', { name: 'Archived' }))
+
+    const deleteRecipe = await screen.findByRole('button', { name: 'Delete permanently Old soup' })
+    const deleteIngredient = screen.getByRole('button', { name: 'Delete permanently Old spice' })
+    expect(deleteRecipe).toBeEnabled()
+    expect(deleteIngredient).toBeEnabled()
+    await user.click(deleteRecipe)
+    await user.click(deleteIngredient)
+
+    expect(screen.queryByText('Old soup')).not.toBeInTheDocument()
+    expect(screen.queryByText('Old spice')).not.toBeInTheDocument()
+    expect(invoke).toHaveBeenCalledWith('delete_archived_recipe', { id: 1 })
+    expect(invoke).toHaveBeenCalledWith('delete_archived_ingredient', { id: 1 })
+    confirm.mockRestore()
   })
 
   it('exports an Event planning PDF even when its menu has no Recipes', async () => {
