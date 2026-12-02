@@ -15,6 +15,12 @@ counts and see the combined ingredient requirements for an event.
 The first release targets Linux Mint 22.3 on amd64, distributed as a Debian
 package. Windows, macOS, and broader Linux support are planned for later.
 
+## Install Linux Mint
+
+Download `Recettes_0.1.0_amd64.deb` from the latest GitHub Release. Open the
+download in Software Install or double-click it, then choose **Install**.
+Updates are manual: download and install a newer release when one is published.
+
 ## Development
 
 The current implementation is the Tauri/React app shell: it opens on the Recipe
