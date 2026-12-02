@@ -1,3 +1,4 @@
+// Throwaway: three distinct Events layouts, switchable via ?variant= in development.
 import { useEffect } from 'react'
 import './EventsPrototype.css'
 
