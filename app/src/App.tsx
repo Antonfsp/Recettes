@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
+import EventsPrototype, { type EventPrototypeVariant } from './EventsPrototype'
 import './App.css'
 
 type Language = 'en' | 'fr'
@@ -469,7 +470,18 @@ function App() {
   const [ingredientError, setIngredientError] = useState<string | null>(null)
   const [archivedError, setArchivedError] = useState<string | null>(null)
   const [savingRecipe, setSavingRecipe] = useState(false)
-  const [activeScreen, setActiveScreen] = useState<Screen>('recipes')
+  const [activeScreen, setActiveScreen] = useState<Screen>(() =>
+    import.meta.env.MODE === 'development'
+      && ['timeline', 'service-board', 'overview'].includes(
+        new URLSearchParams(window.location.search).get('variant') ?? '',
+      )
+      ? 'events'
+      : 'recipes',
+  )
+  const [eventPrototypeVariant, setEventPrototypeVariant] = useState<EventPrototypeVariant>(() => {
+    const variant = new URLSearchParams(window.location.search).get('variant')
+    return variant === 'service-board' || variant === 'overview' ? variant : 'timeline'
+  })
   const [systemDark, setSystemDark] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [libraryStatus, setLibraryStatus] = useState<string | null>(null)
@@ -1297,6 +1309,24 @@ function App() {
         )}
 
         {activeScreen === 'events' && (
+          import.meta.env.MODE === 'development' ? (
+            <EventsPrototype
+              events={events}
+              language={language}
+              variant={eventPrototypeVariant}
+              onVariantChange={(variant) => {
+                setEventPrototypeVariant(variant)
+                const url = new URL(window.location.href)
+                url.searchParams.set('variant', variant)
+                window.history.replaceState({}, '', url)
+              }}
+              onPlanEvent={() => openEventForm()}
+              onEditEvent={(eventId) => {
+                const event = events.find((item) => item.id === eventId)
+                if (event) openEventForm(event)
+              }}
+            />
+          ) : (
           <section aria-labelledby="page-title">
             <div className="page-heading">
               <p className="eyebrow">{language === 'fr' ? 'VOS PROJETS' : 'YOUR PLANS'}</p>
@@ -1480,6 +1510,7 @@ function App() {
               </div>
             )}
           </section>
+          )
         )}
 
         {activeScreen === 'new-event' && (
