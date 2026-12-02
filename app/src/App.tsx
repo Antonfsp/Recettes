@@ -599,6 +599,7 @@ function App() {
       : settings?.themePreference ?? (systemDark ? 'dark' : 'light')
   const text = copy[language]
   const matchingEvents = events.filter((event) => eventMatchesSearch(event, eventSearch))
+  const showRecipeWelcome = recipes.length === 0 && !recipeSearch.trim()
   const displayedRecipes = recipeSearch.trim()
     ? recipes
     : [...recipes].sort((left, right) =>
@@ -1014,7 +1015,7 @@ function App() {
               <h1 id="page-title">{text.recipes}</h1>
             </div>
             {archivedError && <p className="recipe-error" role="alert">{archivedError}</p>}
-            {recipes.length === 0 && (
+            {showRecipeWelcome && (
             <div className="welcome-card">
               <div className="welcome-mark" aria-hidden="true">R</div>
               <p className="eyebrow">{language === 'fr' ? 'BIENVENUE DANS RECETTES' : 'WELCOME TO RECETTES'}</p>
@@ -1036,8 +1037,8 @@ function App() {
               </p>
             </div>
             )}
-            {recipes.length === 0 && <p className="empty-list-label">{text.noRecipes}</p>}
-            {recipes.length > 0 && (
+            {showRecipeWelcome && <p className="empty-list-label">{text.noRecipes}</p>}
+            {!showRecipeWelcome && (
               <RecipeList
                 recipes={displayedRecipes}
                 search={recipeSearch}

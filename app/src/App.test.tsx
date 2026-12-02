@@ -827,6 +827,25 @@ describe('first-run experience', () => {
       expect(screen.queryByRole('heading', { name: 'Soup' })).not.toBeInTheDocument()
     })
 
+    it('distinguishes no search matches from an empty recipe library', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`INSERT INTO recipes (id, title) VALUES (1, 'Baguette')`)
+
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+      expect(await screen.findByRole('heading', { name: 'Baguette' })).toBeVisible()
+
+      const search = screen.getByRole('searchbox', { name: 'Search recipes' })
+      await user.type(search, 'cette')
+
+      expect(screen.getByText('No recipes match your search.')).toBeVisible()
+      expect(screen.queryByText('No recipes yet')).not.toBeInTheDocument()
+
+      await user.clear(search)
+      expect(await screen.findByRole('heading', { name: 'Baguette' })).toBeVisible()
+    })
+
     it('preserves the page scroll position while Recipe details are open', async () => {
       Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
       database.exec(`INSERT INTO recipes (id, title) VALUES (1, 'Baguette')`)
