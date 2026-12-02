@@ -1914,19 +1914,26 @@ function RecipeList({
     const dialog = dialogRef.current
     if (!selectedRecipe || !dialog) return
 
+    const scrollY = window.scrollY
+    const previousOverflow = document.documentElement.style.overflow
+
     if (typeof dialog.showModal === 'function') {
       dialog.showModal()
     } else {
       dialog.setAttribute('open', '')
     }
+    document.documentElement.style.overflow = 'hidden'
 
     return () => {
-      if (!dialog.open) return
-      if (typeof dialog.close === 'function') {
-        dialog.close()
-      } else {
-        dialog.removeAttribute('open')
+      if (dialog.open) {
+        if (typeof dialog.close === 'function') {
+          dialog.close()
+        } else {
+          dialog.removeAttribute('open')
+        }
       }
+      document.documentElement.style.overflow = previousOverflow
+      if (window.scrollY !== scrollY) window.scrollTo(0, scrollY)
     }
   }, [selectedRecipe])
 

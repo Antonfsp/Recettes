@@ -827,6 +827,39 @@ describe('first-run experience', () => {
       expect(screen.queryByRole('heading', { name: 'Soup' })).not.toBeInTheDocument()
     })
 
+    it('preserves the page scroll position while Recipe details are open', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`INSERT INTO recipes (id, title) VALUES (1, 'Baguette')`)
+
+      const initialScrollY = window.scrollY
+      const initialOverflow = document.documentElement.style.overflow
+      const originalScrollTo = window.scrollTo
+      const scrollTo = vi.fn()
+      Object.defineProperty(window, 'scrollY', { configurable: true, value: 240 })
+      window.scrollTo = scrollTo
+
+      try {
+        const user = userEvent.setup()
+        render(<App />)
+        await screen.findByRole('heading', { name: 'Recipes' })
+
+        await user.click(screen.getByRole('button', { name: 'Open recipe details: Baguette' }))
+        const dialog = await screen.findByRole('dialog', { name: 'Baguette' })
+        expect(document.documentElement.style.overflow).toBe('hidden')
+
+        Object.defineProperty(window, 'scrollY', { configurable: true, value: 480 })
+        await user.click(within(dialog).getByRole('button', { name: 'Close recipe details' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+        expect(scrollTo).toHaveBeenCalledWith(0, 240)
+        expect(document.documentElement.style.overflow).toBe(initialOverflow)
+      } finally {
+        cleanup()
+        window.scrollTo = originalScrollTo
+        Object.defineProperty(window, 'scrollY', { configurable: true, value: initialScrollY })
+      }
+    })
+
     it('offers PDF export only in a complete Recipe dialog', async () => {
       Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
       database.exec(`
