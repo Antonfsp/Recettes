@@ -2279,7 +2279,6 @@ fn export_recipe_pdf_to_connection(
     }
 
     let french = language == "fr";
-    let title_label = if french { "Recette" } else { "Recipe" };
     let yield_label = if french { "Rendement" } else { "Yield" };
     let ingredients_label = if french {
         "Ingrédients"
@@ -2292,17 +2291,15 @@ fn export_recipe_pdf_to_connection(
         "Preparation"
     };
     let servings_label = if french { "parts" } else { "servings" };
-    let mut text_lines = vec![title_label.to_string(), title.clone()];
+    let mut blocks = vec![PdfBlock::Title(title.clone())];
     if let Some(description) = description {
-        text_lines.push(if french {
-            "Description".into()
-        } else {
-            "Description".into()
-        });
-        text_lines.push(description);
+        blocks.push(PdfBlock::Subsection("Description".into()));
+        blocks.push(PdfBlock::Paragraph(description));
     }
-    text_lines.push(format!("{yield_label}: {yield_count} {servings_label}"));
-    text_lines.push(ingredients_label.to_string());
+    blocks.push(PdfBlock::Metadata(format!(
+        "{yield_label}: {yield_count} {servings_label}"
+    )));
+    blocks.push(PdfBlock::Section(ingredients_label.to_string()));
     for line in &lines {
         let amount = if let Some(qualitative) = &line.qualitative_amount {
             qualitative.clone()
@@ -2324,16 +2321,16 @@ fn export_recipe_pdf_to_connection(
         } else {
             format!("{}: {}", line.ingredient.name, amount)
         };
-        text_lines.push(text);
+        blocks.push(PdfBlock::Bullet(text));
     }
     if !steps.is_empty() {
-        text_lines.push(preparation_label.to_string());
+        blocks.push(PdfBlock::Section(preparation_label.to_string()));
         for (index, step) in steps.iter().enumerate() {
-            text_lines.push(format!("{}. {}", index + 1, step));
+            blocks.push(PdfBlock::Numbered(format!("{}. {}", index + 1, step)));
         }
     }
 
-    write_pdf(title_label, text_lines, output_path)
+    write_pdf(&title, blocks, output_path)
 }
 
 #[tauri::command]
@@ -2423,7 +2420,6 @@ fn export_event_recipe_pdf_to_connection(
     let event_label = if french { "Événement" } else { "Event" };
     let service_label = if french { "Service" } else { "Meal service" };
     let course_label = if french { "Cours" } else { "Course" };
-    let recipe_label = if french { "Recette" } else { "Recipe" };
     let guests_label = if french { "Invités" } else { "Guests" };
     let servings_label = if french { "parts" } else { "servings" };
     let ingredients_label = if french {
@@ -2436,18 +2432,18 @@ fn export_event_recipe_pdf_to_connection(
     } else {
         "Preparation"
     };
-    let mut text_lines = vec![
-        format!("{event_label}: {event_name}"),
-        format!("{service_label}: {service_name}"),
-        format!("{course_label}: {course_name}"),
-        format!("{guests_label}: {guest_count} {servings_label}"),
-        format!("{recipe_label}: {title}"),
+    let mut blocks = vec![
+        PdfBlock::Title(title.clone()),
+        PdfBlock::Metadata(format!("{event_label}: {event_name}")),
+        PdfBlock::Metadata(format!("{service_label}: {service_name}")),
+        PdfBlock::Metadata(format!("{course_label}: {course_name}")),
+        PdfBlock::Metadata(format!("{guests_label}: {guest_count} {servings_label}")),
     ];
     if let Some(description) = description {
-        text_lines.push("Description".into());
-        text_lines.push(description);
+        blocks.push(PdfBlock::Subsection("Description".into()));
+        blocks.push(PdfBlock::Paragraph(description));
     }
-    text_lines.push(ingredients_label.into());
+    blocks.push(PdfBlock::Section(ingredients_label.into()));
     for line in &lines {
         let amount = if let Some(qualitative) = &line.qualitative_amount {
             qualitative.clone()
@@ -2465,20 +2461,20 @@ fn export_event_recipe_pdf_to_connection(
         } else {
             String::new()
         };
-        text_lines.push(if amount.is_empty() {
+        blocks.push(PdfBlock::Bullet(if amount.is_empty() {
             line.ingredient.name.clone()
         } else {
             format!("{}: {}", line.ingredient.name, amount)
-        });
+        }));
     }
     if !steps.is_empty() {
-        text_lines.push(preparation_label.into());
+        blocks.push(PdfBlock::Section(preparation_label.into()));
         for (index, step) in steps.iter().enumerate() {
-            text_lines.push(format!("{}. {}", index + 1, step));
+            blocks.push(PdfBlock::Numbered(format!("{}. {}", index + 1, step)));
         }
     }
 
-    write_pdf(recipe_label, text_lines, output_path)
+    write_pdf(&title, blocks, output_path)
 }
 
 #[tauri::command]
@@ -2501,13 +2497,11 @@ fn export_event_pdf_to_connection(
 ) -> Result<(), String> {
     let event = EventStore::load(connection, event_id)?;
     let french = language == "fr";
-    let event_label = if french { "Événement" } else { "Event" };
     let guests_label = if french { "Invités" } else { "Guests" };
     let servings_label = if french { "parts" } else { "servings" };
     let menu_label = if french { "Menu" } else { "Menu" };
     let service_label = if french { "Service" } else { "Meal service" };
     let course_label = if french { "Cours" } else { "Course" };
-    let recipe_label = if french { "Recette" } else { "Recipe" };
     let no_services_label = if french {
         "Aucun service repas"
     } else {
@@ -2534,62 +2528,71 @@ fn export_event_pdf_to_connection(
     } else {
         "Combined Event total"
     };
-    let mut text_lines = vec![
-        format!("{event_label}: {}", event.name),
-        format!("{guests_label}: {} {servings_label}", event.guest_count),
-        menu_label.into(),
+    let mut blocks = vec![
+        PdfBlock::Title(event.name.clone()),
+        PdfBlock::Metadata(format!(
+            "{guests_label}: {} {servings_label}",
+            event.guest_count
+        )),
+        PdfBlock::Section(menu_label.into()),
     ];
 
     if event.meal_services.is_empty() {
-        text_lines.push(no_services_label.into());
+        blocks.push(PdfBlock::Paragraph(no_services_label.into()));
     }
     for service in &event.meal_services {
-        text_lines.push(format!("{service_label}: {}", service.name));
+        blocks.push(PdfBlock::Subsection(format!(
+            "{service_label}: {}",
+            service.name
+        )));
         if service.courses.is_empty() {
-            text_lines.push(no_entries_label.into());
+            blocks.push(PdfBlock::Paragraph(no_entries_label.into()));
         }
         for course in &service.courses {
-            text_lines.push(format!("{course_label}: {}", course.name));
+            blocks.push(PdfBlock::NestedHeading(format!(
+                "{course_label}: {}",
+                course.name
+            )));
             if course.entries.is_empty() {
-                text_lines.push(no_entries_label.into());
+                blocks.push(PdfBlock::Paragraph(no_entries_label.into()));
             }
             for entry in &course.entries {
-                text_lines.push(format!("{recipe_label}: {}", entry.recipe_title));
+                blocks.push(PdfBlock::Bullet(entry.recipe_title.clone()));
             }
         }
     }
 
-    text_lines.push(shopping_label.into());
+    blocks.push(PdfBlock::Section(shopping_label.into()));
     for service_total in &event.shopping_list.meal_services {
-        text_lines.push(if french {
+        blocks.push(PdfBlock::Subsection(if french {
             format!("{subtotal_label}: {}", service_total.name)
         } else {
             format!("{} {subtotal_label}", service_total.name)
-        });
+        }));
         if !append_pdf_shopping_lines(
-            &mut text_lines,
+            &mut blocks,
             &service_total.numeric_lines,
             &service_total.qualitative_lines,
             language,
         )? {
-            text_lines.push(no_ingredients_label.into());
+            blocks.push(PdfBlock::Paragraph(no_ingredients_label.into()));
         }
     }
-    text_lines.push(event_total_label.into());
+    blocks.push(PdfBlock::Subsection(event_total_label.into()));
     if !append_pdf_shopping_lines(
-        &mut text_lines,
+        &mut blocks,
         &event.shopping_list.event_total.numeric_lines,
         &event.shopping_list.event_total.qualitative_lines,
         language,
     )? {
-        text_lines.push(no_ingredients_label.into());
+        blocks.push(PdfBlock::Paragraph(no_ingredients_label.into()));
     }
 
-    write_pdf(event_label, text_lines, output_path)
+    write_pdf(&event.name, blocks, output_path)
 }
 
 fn append_pdf_shopping_lines(
-    text_lines: &mut Vec<String>,
+    blocks: &mut Vec<PdfBlock>,
     numeric_lines: &[ShoppingLine],
     qualitative_lines: &[ShoppingLine],
     language: &str,
@@ -2610,66 +2613,209 @@ fn append_pdf_shopping_lines(
         } else {
             format!("{}: {}", line.ingredient.name, amount)
         };
-        text_lines.push(text);
+        blocks.push(PdfBlock::Bullet(text));
     }
     for line in qualitative_lines {
-        text_lines.push(format!(
+        blocks.push(PdfBlock::Bullet(format!(
             "{}: {}",
             line.ingredient.name,
             line.qualitative_amount
                 .as_deref()
                 .ok_or("Qualitative shopping totals require an amount.")?
-        ));
+        )));
     }
     Ok(!numeric_lines.is_empty() || !qualitative_lines.is_empty())
 }
 
-fn write_pdf(title: &str, text_lines: Vec<String>, output_path: &str) -> Result<(), String> {
+enum PdfBlock {
+    Title(String),
+    Metadata(String),
+    Section(String),
+    Subsection(String),
+    NestedHeading(String),
+    Paragraph(String),
+    Bullet(String),
+    Numbered(String),
+}
+
+#[derive(Clone, Copy)]
+struct PdfTextStyle {
+    font_size: f32,
+    line_height_mm: f32,
+    gap_before_mm: f32,
+    left_margin_mm: f32,
+    max_chars: usize,
+}
+
+fn write_pdf(title: &str, blocks: Vec<PdfBlock>, output_path: &str) -> Result<(), String> {
     const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
     let font = ParsedFont::from_bytes(FONT_BYTES, 0, &mut Vec::new())
         .ok_or("The PDF font could not be loaded.")?;
     let mut document = PdfDocument::new(title);
     let font_id = document.add_font(&font);
 
-    let mut wrapped_lines = Vec::new();
-    for text in text_lines {
-        let chars = text.chars().collect::<Vec<_>>();
-        for chunk in chars.chunks(90) {
-            wrapped_lines.push(chunk.iter().collect::<String>());
-        }
-    }
-
     let mut pages = Vec::new();
-    for page_lines in wrapped_lines.chunks(38) {
-        let mut ops = vec![
-            Op::StartTextSection,
-            Op::SetTextCursor {
-                pos: Point::new(Mm(15.0), Mm(280.0)),
-            },
-            Op::SetFont {
-                font: PdfFontHandle::External(font_id.clone()),
-                size: Pt(10.0),
-            },
-            Op::SetLineHeight { lh: Pt(12.0) },
-        ];
-        for (index, line) in page_lines.iter().enumerate() {
-            ops.push(Op::ShowText {
-                items: vec![TextItem::Text(line.clone())],
-            });
-            if index + 1 < page_lines.len() {
-                ops.push(Op::AddLineBreak);
+    let mut operations = Vec::new();
+    let mut y = 278.0;
+    for block in blocks {
+        let (text, style, prefix) = match block {
+            PdfBlock::Title(text) => (
+                text,
+                PdfTextStyle {
+                    font_size: 24.0,
+                    line_height_mm: 11.0,
+                    gap_before_mm: 0.0,
+                    left_margin_mm: 15.0,
+                    max_chars: 38,
+                },
+                "",
+            ),
+            PdfBlock::Metadata(text) => (
+                text,
+                PdfTextStyle {
+                    font_size: 9.0,
+                    line_height_mm: 4.5,
+                    gap_before_mm: 1.0,
+                    left_margin_mm: 15.0,
+                    max_chars: 92,
+                },
+                "",
+            ),
+            PdfBlock::Section(text) => (
+                text,
+                PdfTextStyle {
+                    font_size: 14.0,
+                    line_height_mm: 7.0,
+                    gap_before_mm: 7.0,
+                    left_margin_mm: 15.0,
+                    max_chars: 62,
+                },
+                "",
+            ),
+            PdfBlock::Subsection(text) => (
+                text,
+                PdfTextStyle {
+                    font_size: 11.0,
+                    line_height_mm: 5.5,
+                    gap_before_mm: 4.0,
+                    left_margin_mm: 15.0,
+                    max_chars: 82,
+                },
+                "",
+            ),
+            PdfBlock::NestedHeading(text) => (
+                text,
+                PdfTextStyle {
+                    font_size: 10.0,
+                    line_height_mm: 5.0,
+                    gap_before_mm: 2.0,
+                    left_margin_mm: 20.0,
+                    max_chars: 84,
+                },
+                "",
+            ),
+            PdfBlock::Paragraph(text) => (
+                text,
+                PdfTextStyle {
+                    font_size: 10.0,
+                    line_height_mm: 5.0,
+                    gap_before_mm: 2.0,
+                    left_margin_mm: 15.0,
+                    max_chars: 88,
+                },
+                "",
+            ),
+            PdfBlock::Bullet(text) => (
+                text,
+                PdfTextStyle {
+                    font_size: 10.0,
+                    line_height_mm: 5.0,
+                    gap_before_mm: 1.0,
+                    left_margin_mm: 20.0,
+                    max_chars: 84,
+                },
+                "• ",
+            ),
+            PdfBlock::Numbered(text) => (
+                text,
+                PdfTextStyle {
+                    font_size: 10.0,
+                    line_height_mm: 5.0,
+                    gap_before_mm: 2.0,
+                    left_margin_mm: 20.0,
+                    max_chars: 84,
+                },
+                "",
+            ),
+        };
+        let wrapped_lines = wrap_pdf_text(&text, style.max_chars);
+        y -= style.gap_before_mm;
+        for (index, line) in wrapped_lines.iter().enumerate() {
+            if y < 18.0 {
+                pages.push(PdfPage::new(Mm(210.0), Mm(297.0), operations));
+                operations = Vec::new();
+                y = 278.0;
             }
+            operations.push(Op::StartTextSection);
+            operations.push(Op::SetFont {
+                font: PdfFontHandle::External(font_id.clone()),
+                size: Pt(style.font_size),
+            });
+            operations.push(Op::SetTextCursor {
+                pos: Point::new(Mm(style.left_margin_mm), Mm(y)),
+            });
+            operations.push(Op::ShowText {
+                items: vec![TextItem::Text(format!(
+                    "{}{}",
+                    if index == 0 { prefix } else { "" },
+                    line
+                ))],
+            });
+            operations.push(Op::EndTextSection);
+            y -= style.line_height_mm;
         }
-        ops.push(Op::EndTextSection);
-        pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));
     }
-    if pages.is_empty() {
-        pages.push(PdfPage::new(Mm(210.0), Mm(297.0), vec![Op::EndTextSection]));
+    if !operations.is_empty() || pages.is_empty() {
+        pages.push(PdfPage::new(Mm(210.0), Mm(297.0), operations));
     }
     let pdf_bytes = document
         .with_pages(pages)
         .save(&PdfSaveOptions::default(), &mut Vec::new());
     std::fs::write(output_path, pdf_bytes).map_err(|error| error.to_string())
+}
+
+fn wrap_pdf_text(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let word_chars = word.chars().collect::<Vec<_>>();
+        if word_chars.len() > max_chars {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            lines.extend(
+                word_chars
+                    .chunks(max_chars)
+                    .map(|chunk| chunk.iter().collect()),
+            );
+            continue;
+        }
+        let next_length = line.chars().count() + usize::from(!line.is_empty()) + word_chars.len();
+        if !line.is_empty() && next_length > max_chars {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2927,6 +3073,8 @@ mod tests {
         assert!(text.contains("6 parts"));
         assert!(text.contains("Flour: 1,5 kg"));
         assert!(text.contains("Salt: au goût"));
+        assert!(text.contains("• Flour: 1,5 kg"));
+        assert!(text.contains("1. Mixer la pâte"));
         assert!(text.find("Flour:").unwrap() < text.find("Salt:").unwrap());
         assert!(
             text.find("Mixer la pâte").unwrap() < text.find("Cuire pendant 30 minutes").unwrap()
@@ -3054,6 +3202,8 @@ mod tests {
         assert!(text.contains("1.5 kg"));
         assert!(text.contains("Combined Event total"));
         assert!(text.contains("3.5 kg"));
+        assert!(text.contains("• Bread"));
+        assert!(text.contains("• Flour: 2 kg"));
         assert!(text.find("Brunch").unwrap() < text.find("Dinner").unwrap());
         assert!(!text.contains("PRIVATE METHOD"));
     }
@@ -3108,7 +3258,7 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Événement: Goûter"));
+        assert!(text.contains("Goûter"));
         assert!(text.contains("Service: Collation"));
         assert!(text.contains("Cours: Dessert"));
         assert!(text.contains("Aucune recette prévue"));
@@ -3182,6 +3332,8 @@ mod tests {
         assert!(pdf_text.contains("Pain français"));
         assert!(pdf_text.contains("Une miche quotidienne"));
         assert!(pdf_text.contains("4 parts"));
+        assert!(pdf_text.contains("• Flour: 500 g"));
+        assert!(pdf_text.contains("1. Mix ingredients"));
         assert!(pdf_text.find("Flour").unwrap() < pdf_text.find("Salt").unwrap());
         assert!(
             pdf_text.find("Mix ingredients").unwrap()

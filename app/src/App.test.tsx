@@ -1246,7 +1246,7 @@ describe('first-run experience', () => {
     expect(scaledLists[1]).toHaveTextContent('6 g')
   })
 
-  it('shows read-only per-service and combined shopping totals', async () => {
+  it('keeps shopping totals in the Event PDF instead of the Events screen', async () => {
     Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
     database.exec(`
       INSERT INTO ingredients (id, name) VALUES (1, 'Flour'), (2, 'Salt');
@@ -1274,11 +1274,14 @@ describe('first-run experience', () => {
     await user.click(screen.getByRole('button', { name: 'Events' }))
 
     expect(await screen.findByRole('heading', { name: 'Banquet' })).toBeVisible()
-    expect(screen.getByRole('heading', { name: 'Shopping list' })).toBeVisible()
-    expect(screen.getAllByRole('region', { name: /shopping list/i })).toHaveLength(4)
-    expect(screen.getAllByText('1 kg').length).toBeGreaterThanOrEqual(2)
-    expect(screen.getAllByText('2 kg')).toHaveLength(1)
-    expect(screen.getAllByText('to taste').length).toBeGreaterThanOrEqual(2)
+    expect(screen.queryByRole('heading', { name: 'Shopping list' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: /shopping list/i })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Export Event PDF' }))
+    expect(invoke).toHaveBeenCalledWith('export_event_pdf', {
+      eventId: 1,
+      language: 'en',
+      outputPath: '/tmp/recipe.pdf',
+    })
   })
 
   it('resolves guest counts from entry, Course, Meal service and Event with localized scaling', async () => {
