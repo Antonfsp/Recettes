@@ -170,6 +170,22 @@ type EventPlan = {
   }>
 }
 
+function eventMatchesSearch(event: EventPlan, search: string): boolean {
+  const query = search.trim().toLowerCase()
+  if (!query) return true
+  const names = [
+    event.name,
+    ...event.mealServices.flatMap((service) => [
+      service.name,
+      ...service.courses.flatMap((course) => [
+        course.name,
+        ...course.entries.map((entry) => entry.recipeTitle),
+      ]),
+    ]),
+  ]
+  return names.some((name) => name.toLowerCase().includes(query))
+}
+
 const copy = {
   en: {
     recipes: 'Recipes',
@@ -186,6 +202,9 @@ const copy = {
     noRecipes: 'No recipes yet',
     eventsTitle: 'Plan your events',
     eventsDescription: 'Build a menu from your recipe library for each meal service.',
+    searchEvents: 'Search Events',
+    searchEventsPlaceholder: 'Event, meal service, Course, or Recipe',
+    noEventSearchResults: 'No Events match your search.',
     language: 'Language',
     systemLanguage: 'Follow system language',
     english: 'English',
@@ -282,6 +301,7 @@ const copy = {
     deleteEvent: 'Delete Event',
     deleteEventConfirmation: 'Delete this Event and its plan?',
     noEvents: 'No Events yet',
+    mealServicesShort: 'meal services',
     upcomingEvents: 'Upcoming',
     pastEvents: 'Past',
     undatedEvents: 'Undated',
@@ -318,6 +338,9 @@ const copy = {
     noRecipes: 'Aucune recette pour le moment',
     eventsTitle: 'Planifiez vos événements',
     eventsDescription: 'Composez un menu à partir de votre bibliothèque pour chaque repas.',
+    searchEvents: 'Rechercher des événements',
+    searchEventsPlaceholder: 'Événement, repas, cours ou recette',
+    noEventSearchResults: 'Aucun événement ne correspond à la recherche.',
     language: 'Langue',
     systemLanguage: 'Suivre la langue du système',
     english: 'Anglais',
@@ -414,6 +437,7 @@ const copy = {
     deleteEvent: 'Supprimer l’événement',
     deleteEventConfirmation: 'Supprimer cet événement et son plan ?',
     noEvents: 'Aucun événement pour le moment',
+    mealServicesShort: 'repas',
     upcomingEvents: 'À venir',
     pastEvents: 'Passés',
     undatedEvents: 'Sans date',
@@ -458,6 +482,7 @@ function App() {
   const [archivedRecipes, setArchivedRecipes] = useState<ArchivedRecipe[]>([])
   const [archivedIngredients, setArchivedIngredients] = useState<ArchivedIngredient[]>([])
   const [recipeSearch, setRecipeSearch] = useState('')
+  const [eventSearch, setEventSearch] = useState('')
   const [recipeDraft, setRecipeDraft] = useState<RecipeDraft | null>(null)
   const [events, setEvents] = useState<EventPlan[]>([])
   const [eventDraft, setEventDraft] = useState<EventDraft | null>(null)
@@ -577,6 +602,7 @@ function App() {
         : 'light'
       : settings?.themePreference ?? (systemDark ? 'dark' : 'light')
   const text = copy[language]
+  const matchingEvents = events.filter((event) => eventMatchesSearch(event, eventSearch))
   const displayedRecipes = recipeSearch.trim()
     ? recipes
     : [...recipes].sort((left, right) =>
@@ -1302,7 +1328,7 @@ function App() {
               <p className="eyebrow">{language === 'fr' ? 'VOS PROJETS' : 'YOUR PLANS'}</p>
               <h1 id="page-title">{text.events}</h1>
             </div>
-            {events.length === 0 ? (
+            {events.length === 0 && !eventSearch.trim() ? (
               <div className="section-empty">
                 <div className="section-icon" aria-hidden="true">◇</div>
                 <h2>{text.eventsTitle}</h2>
@@ -1314,33 +1340,61 @@ function App() {
               </div>
             ) : (
               <div className="event-list">
-                <button type="button" className="button button-primary" onClick={() => openEventForm()}>
-                  {text.planEvent}
-                </button>
+                <div className="event-toolbar">
+                  <label className="event-search">
+                    <span>{text.searchEvents}</span>
+                    <input
+                      type="search"
+                      aria-label={text.searchEvents}
+                      placeholder={text.searchEventsPlaceholder}
+                      value={eventSearch}
+                      onChange={(change) => setEventSearch(change.target.value)}
+                    />
+                  </label>
+                  <button type="button" className="button button-primary" onClick={() => openEventForm()}>
+                    {text.planEvent}
+                  </button>
+                </div>
+                {events.length > 0 && matchingEvents.length === 0 ? (
+                  <p className="event-search-empty" role="status">{text.noEventSearchResults}</p>
+                ) : (
+                <>
                 {[
                   {
                     title: text.upcomingEvents,
-                    items: events
+                    items: matchingEvents
                       .filter((event) => event.dateRange && new Date(event.dateRange.end).getTime() >= Date.now())
                       .sort((left, right) => left.dateRange!.start.localeCompare(right.dateRange!.start)),
                   },
                   {
                     title: text.pastEvents,
-                    items: events
+                    items: matchingEvents
                       .filter((event) => event.dateRange && new Date(event.dateRange.end).getTime() < Date.now())
                       .sort((left, right) => right.dateRange!.start.localeCompare(left.dateRange!.start)),
                   },
                   {
                     title: text.undatedEvents,
-                    items: events.filter((event) => !event.dateRange),
+                    items: matchingEvents.filter((event) => !event.dateRange),
                   },
                 ].map((group) => group.items.length > 0 && (
-                  <section key={group.title}>
+                  <section className="event-group" key={group.title}>
                     <h2>{group.title}</h2>
+                    <div className="events-timeline">
                     {group.items.map((event) => (
-                      <article className="event-card" key={event.id}>
-                        <h3>{event.name}</h3>
-                        {event.dateRange && <p>{event.dateRange.start} – {event.dateRange.end}</p>}
+                      <div className="events-timeline-row" key={event.id}>
+                        <div className="events-timeline-date">
+                          {event.dateRange
+                            ? `${event.dateRange.start}${event.dateRange.start !== event.dateRange.end ? ` – ${event.dateRange.end}` : ''}`
+                            : text.undatedEvents}
+                        </div>
+                        <div className="events-timeline-track" aria-hidden="true"><span /></div>
+                        <article className="event-card">
+                        <div className="event-card-header">
+                          <div>
+                            <h3>{event.name}</h3>
+                            <p>{event.guestCount} {text.servings} <span>·</span> {event.mealServices.length} {text.mealServicesShort}</p>
+                          </div>
+                        </div>
                         {event.mealServices.map((service) => (
                           <div key={service.id}>
                             <h4>{service.name}</h4>
@@ -1362,9 +1416,9 @@ function App() {
                                           ))}
                                         </ul>
                                         <button
-                                          type="button"
-                                          className="button button-secondary"
-                                          onClick={async () => {
+                                            type="button"
+                                            className="button button-secondary"
+                                            onClick={async () => {
                                             const outputPath = await save({
                                               defaultPath: `${entry.recipeTitle}.pdf`,
                                               filters: [{ name: 'PDF', extensions: ['pdf'] }],
@@ -1442,6 +1496,7 @@ function App() {
                             </section>
                           </section>
                         )}
+                        <div className="event-actions">
                         <button
                           type="button"
                           className="button button-secondary"
@@ -1463,20 +1518,25 @@ function App() {
                                 setExportStatus(exportErrorMessage(exportError, text.exportPdfError))
                               }
                             }
-                          }}
-                        >
-                          {text.exportEventPdf}
-                        </button>
-                        <button type="button" className="button button-secondary" onClick={() => handleDeleteEvent(event.id)}>
-                          {text.deleteEvent}
-                        </button>
-                        <button type="button" className="button button-secondary" onClick={() => openEventForm(event)}>
-                          {language === 'fr' ? 'Modifier l’événement' : 'Edit Event'}
-                        </button>
-                      </article>
+                            }}
+                          >
+                            {text.exportEventPdf}
+                          </button>
+                          <button type="button" className="button button-secondary" onClick={() => handleDeleteEvent(event.id)}>
+                            {text.deleteEvent}
+                          </button>
+                          <button type="button" className="button button-secondary" onClick={() => openEventForm(event)}>
+                            {language === 'fr' ? 'Modifier l’événement' : 'Edit Event'}
+                          </button>
+                        </div>
+                        </article>
+                      </div>
                     ))}
+                    </div>
                   </section>
                 ))}
+                </>
+                )}
               </div>
             )}
           </section>

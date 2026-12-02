@@ -1005,6 +1005,58 @@ describe('first-run experience', () => {
     })
   })
 
+  it('searches Events by any name in the Event block and retains the whole matching Event', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`
+        INSERT INTO ingredients (id, name) VALUES (1, 'Tomato'), (2, 'Flour');
+        INSERT INTO recipes (id, title, recipe_yield) VALUES
+          (1, 'Tomato tart', 4),
+          (2, 'Bread', 4);
+        INSERT INTO recipe_ingredient_lines
+          (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value) VALUES
+          (1, 0, 1, '2', 'built_in_count', 'piece'),
+          (2, 0, 2, '500', 'mass', 'g');
+        INSERT INTO events (id, name, guest_count) VALUES
+          (1, 'Garden party', 8),
+          (2, 'Family weekend', 4);
+        INSERT INTO meal_services (id, event_id, name, date_time, position) VALUES
+          (1, 1, 'Lunch', '2027-06-10T12:00:00', 0),
+          (2, 1, 'Dinner', '2027-06-10T19:00:00', 1),
+          (3, 2, 'Brunch', '2027-07-10T10:00:00', 0);
+        INSERT INTO courses (id, meal_service_id, name, position) VALUES
+          (1, 1, 'Appetizer', 0),
+          (2, 2, 'Main course', 0),
+          (3, 3, 'Dessert', 0);
+        INSERT INTO event_recipe_entries (id, course_id, recipe_id, position) VALUES
+          (1, 1, 1, 0),
+          (2, 2, 2, 0);
+      `)
+
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+      await user.click(screen.getByRole('button', { name: 'Events' }))
+      const search = await screen.findByRole('searchbox', { name: 'Search Events' })
+
+      for (const query of ['garden', 'dInNeR', 'appetizer', 'tOmAtO']) {
+        await user.clear(search)
+        await user.type(search, query)
+        expect(await screen.findByRole('heading', { name: 'Garden party' })).toBeVisible()
+        expect(screen.queryByRole('heading', { name: 'Family weekend' })).not.toBeInTheDocument()
+        expect(screen.getByText('Lunch')).toBeVisible()
+        expect(screen.getByText('Dinner')).toBeVisible()
+        expect(screen.getByText('Appetizer')).toBeVisible()
+        expect(screen.getByText('Tomato tart')).toBeVisible()
+        expect(screen.getByText('Bread')).toBeVisible()
+      }
+
+      await user.clear(search)
+      expect(await screen.findByRole('heading', { name: 'Family weekend' })).toBeVisible()
+      await user.type(search, 'no matching plans')
+      expect(await screen.findByText('No Events match your search.')).toBeVisible()
+      expect(screen.queryByRole('heading', { name: 'Garden party' })).not.toBeInTheDocument()
+  })
+
   it('archives and restores referenced catalog items without breaking Event or Recipe references', async () => {
     Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
     database.exec(`
