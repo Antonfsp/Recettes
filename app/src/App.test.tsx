@@ -8,11 +8,13 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
 import { invoke } from '@tauri-apps/api/core'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import App from './App'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({
   save: vi.fn(async () => '/tmp/recipe.pdf'),
+  open: vi.fn(async () => null),
 }))
 
 type Settings = {
@@ -440,6 +442,10 @@ function installTauriSettingsBridge() {
       database.prepare(
         'UPDATE settings SET language_preference = ?, theme_preference = ? WHERE id = 1',
       ).run(settings.languagePreference, settings.themePreference)
+      return undefined
+    }
+
+    if (command === 'save_library_backup' || command === 'restore_library_backup') {
       return undefined
     }
 
@@ -1397,5 +1403,31 @@ describe('first-run experience', () => {
     expect(await screen.findByRole('heading', { name: 'Recipes' })).toBeVisible()
     expect(screen.getByText('Your data stays on this device. Backups are manual.')).toBeVisible()
     expect(document.documentElement).toHaveAttribute('lang', 'en')
+  })
+
+  it('backs up and restores the library through explicit Settings actions', async () => {
+    vi.mocked(save).mockResolvedValueOnce('/tmp/Recettes-library.recettes')
+    vi.mocked(open).mockResolvedValueOnce('/tmp/Recettes-library.recettes')
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+
+    const user = userEvent.setup()
+    render(<App />)
+
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Settings' }))
+    await user.click(screen.getByRole('button', { name: 'Back up library' }))
+    expect(invoke).toHaveBeenCalledWith('save_library_backup', {
+      outputPath: '/tmp/Recettes-library.recettes',
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Restore library' }))
+    expect(window.confirm).toHaveBeenCalledWith(
+      'Replace the current library with this backup? This cannot be undone.',
+    )
+    expect(invoke).toHaveBeenCalledWith('restore_library_backup', {
+      inputPath: '/tmp/Recettes-library.recettes',
+    })
+    expect(await screen.findByRole('status')).toHaveTextContent('Library restored.')
   })
 })

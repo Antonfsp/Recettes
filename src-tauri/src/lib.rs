@@ -1,8 +1,97 @@
+use printpdf::*;
+use rusqlite::backup::Backup;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri::{Manager, State};
-use printpdf::*;
+
+fn copy_sqlite_library(
+    source_path: &std::path::Path,
+    destination_path: &std::path::Path,
+) -> Result<(), String> {
+    let source = Connection::open(source_path).map_err(|error| error.to_string())?;
+    if destination_path.exists() {
+        std::fs::remove_file(destination_path).map_err(|error| error.to_string())?;
+    }
+    let mut destination = Connection::open(destination_path).map_err(|error| error.to_string())?;
+    let backup = Backup::new(&source, &mut destination).map_err(|error| error.to_string())?;
+    backup
+        .run_to_completion(32, Duration::from_millis(10), None)
+        .map_err(|error| error.to_string())
+}
+
+fn validate_library_database(database_path: &std::path::Path) -> Result<(), String> {
+    let connection = Connection::open(database_path).map_err(|error| error.to_string())?;
+    for table in [
+        "recipes",
+        "recipe_steps",
+        "recipe_tags",
+        "ingredients",
+        "recipe_ingredient_lines",
+        "events",
+        "meal_services",
+        "courses",
+        "event_recipe_entries",
+    ] {
+        let exists: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if exists == 0 {
+            return Err(format!(
+                "The selected file is not a Recettes library backup (missing {table})."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn save_library_backup_file(
+    database_path: &std::path::Path,
+    backup_path: &std::path::Path,
+) -> Result<(), String> {
+    copy_sqlite_library(database_path, backup_path)
+}
+
+fn restore_library_backup_file(
+    database_path: &std::path::Path,
+    backup_path: &std::path::Path,
+) -> Result<(), String> {
+    let file_name = database_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("library.sqlite");
+    let temporary_path = database_path.with_file_name(format!("{file_name}.restore"));
+    copy_sqlite_library(backup_path, &temporary_path)?;
+    validate_library_database(&temporary_path)?;
+
+    if let Ok(current) = Connection::open(database_path) {
+        let settings = current
+            .query_row(
+                "SELECT language_preference, theme_preference FROM settings WHERE id = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .ok();
+        if let Some((language, theme)) = settings {
+            if let Ok(restored) = Connection::open(&temporary_path) {
+                let _ = restored.execute(
+                    "UPDATE settings SET language_preference = ?1, theme_preference = ?2 WHERE id = 1",
+                    params![language, theme],
+                );
+            }
+        }
+    }
+
+    if database_path.exists() {
+        std::fs::remove_file(database_path).map_err(|error| error.to_string())?;
+    }
+    std::fs::rename(&temporary_path, database_path).map_err(|error| error.to_string())
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -508,24 +597,28 @@ impl RecipeStore {
 
     pub fn list_archived_ingredients(&self) -> Result<Vec<ArchivedIngredient>, String> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT i.id, i.name, COUNT(lines.id)
+        let mut statement = connection
+            .prepare(
+                "SELECT i.id, i.name, COUNT(lines.id)
              FROM ingredients i
              LEFT JOIN recipe_ingredient_lines lines ON lines.ingredient_id = i.id
              WHERE i.archived = 1
              GROUP BY i.id
              ORDER BY i.name COLLATE NOCASE, i.name",
-        ).map_err(|error| error.to_string())?;
-        let rows = statement.query_map([], |row| {
-            Ok(ArchivedIngredient {
-                ingredient: Ingredient {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    is_archived: true,
-                },
-                reference_count: row.get(2)?,
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(ArchivedIngredient {
+                    ingredient: Ingredient {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        is_archived: true,
+                    },
+                    reference_count: row.get(2)?,
+                })
             })
-        }).map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())
     }
@@ -631,12 +724,17 @@ impl RecipeStore {
         recipes
             .into_iter()
             .map(|recipe| {
-                let reference_count: usize = connection.query_row(
-                    "SELECT COUNT(*) FROM event_recipe_entries WHERE recipe_id = ?1",
-                    [recipe.id],
-                    |row| row.get(0),
-                ).map_err(|error| error.to_string())?;
-                Ok(ArchivedRecipe { recipe, reference_count })
+                let reference_count: usize = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM event_recipe_entries WHERE recipe_id = ?1",
+                        [recipe.id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(ArchivedRecipe {
+                    recipe,
+                    reference_count,
+                })
             })
             .collect()
     }
@@ -679,10 +777,12 @@ impl RecipeStore {
 
     fn update_archive_status(&self, table: &str, id: i64, archived: bool) -> Result<(), String> {
         let connection = self.connection()?;
-        let changed = connection.execute(
-            &format!("UPDATE {table} SET archived = ?1 WHERE id = ?2"),
-            params![archived, id],
-        ).map_err(|error| error.to_string())?;
+        let changed = connection
+            .execute(
+                &format!("UPDATE {table} SET archived = ?1 WHERE id = ?2"),
+                params![archived, id],
+            )
+            .map_err(|error| error.to_string())?;
         if changed == 0 {
             return Err("Catalog item not found.".into());
         }
@@ -696,40 +796,50 @@ impl RecipeStore {
         reference_query: &str,
     ) -> Result<(), String> {
         let mut connection = self.connection()?;
-        connection.execute_batch("PRAGMA foreign_keys = ON")
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
             .map_err(|error| error.to_string())?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let archived: Option<bool> = transaction.query_row(
-            &format!("SELECT archived FROM {table} WHERE id = ?1"),
-            [id],
-            |row| row.get(0),
-        ).optional().map_err(|error| error.to_string())?;
+        let archived: Option<bool> = transaction
+            .query_row(
+                &format!("SELECT archived FROM {table} WHERE id = ?1"),
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
         let archived = archived.ok_or("Catalog item not found.")?;
         if !archived {
             return Err("Only archived catalog items can be permanently deleted.".into());
         }
-        let references: usize = transaction.query_row(reference_query, [id], |row| row.get(0))
+        let references: usize = transaction
+            .query_row(reference_query, [id], |row| row.get(0))
             .map_err(|error| error.to_string())?;
         if references > 0 {
             return Err("Catalog item is still referenced.".into());
         }
-        transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
+        transaction
+            .execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
             .map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())
     }
 
     fn load_ingredient(&self, id: i64) -> Result<Ingredient, String> {
-        self.connection()?.query_row(
-            "SELECT id, name, archived FROM ingredients WHERE id = ?1",
-            [id],
-            |row| Ok(Ingredient {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                is_archived: row.get(2)?,
-            }),
-        ).map_err(|error| error.to_string())
+        self.connection()?
+            .query_row(
+                "SELECT id, name, archived FROM ingredients WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(Ingredient {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        is_archived: row.get(2)?,
+                    })
+                },
+            )
+            .map_err(|error| error.to_string())
     }
 
     fn search_rank(recipe: &Recipe, terms: &[String]) -> Option<u8> {
@@ -820,7 +930,9 @@ impl RecipeStore {
             transaction.last_insert_rowid()
         };
 
-        let will_be_complete = input.recipe_yield.is_some_and(|yield_count| yield_count > 0)
+        let will_be_complete = input
+            .recipe_yield
+            .is_some_and(|yield_count| yield_count > 0)
             && !ingredient_lines.is_empty();
         if !will_be_complete && input.id.is_some() {
             let referenced: bool = transaction
@@ -977,7 +1089,16 @@ impl RecipeStore {
 
         rows.into_iter()
             .map(
-                |(position, ingredient_id, name, is_archived, quantity, qualitative_amount, kind, value)| {
+                |(
+                    position,
+                    ingredient_id,
+                    name,
+                    is_archived,
+                    quantity,
+                    qualitative_amount,
+                    kind,
+                    value,
+                )| {
                     let unit = match (kind, value) {
                         (Some(kind), Some(value)) => Some(IngredientUnit {
                             kind: IngredientUnitKind::from_str(&kind)?,
@@ -1036,8 +1157,9 @@ impl EventStore {
         if let Some(parent) = self.database_path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        self.connection()?.execute_batch(
-            "
+        self.connection()?
+            .execute_batch(
+                "
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL CHECK (length(trim(name)) > 0),
@@ -1069,7 +1191,8 @@ impl EventStore {
                 UNIQUE (course_id, position)
             );
             ",
-        ).map_err(|error| error.to_string())
+            )
+            .map_err(|error| error.to_string())
     }
 
     pub fn save(&self, input: EventInput) -> Result<Event, String> {
@@ -1095,28 +1218,36 @@ impl EventStore {
                 }
                 for entry in &course.entries {
                     if entry.guest_count.is_some_and(|count| count <= 0) {
-                        return Err("Recipe-entry guest count must be a positive whole number.".into());
+                        return Err(
+                            "Recipe-entry guest count must be a positive whole number.".into()
+                        );
                     }
                 }
             }
         }
 
         let mut connection = self.connection()?;
-        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
         let event_id = if let Some(id) = input.id {
-            let updated = transaction.execute(
-                "UPDATE events SET name = ?1, guest_count = ?2 WHERE id = ?3",
-                params![input.name.trim(), input.guest_count, id],
-            ).map_err(|error| error.to_string())?;
+            let updated = transaction
+                .execute(
+                    "UPDATE events SET name = ?1, guest_count = ?2 WHERE id = ?3",
+                    params![input.name.trim(), input.guest_count, id],
+                )
+                .map_err(|error| error.to_string())?;
             if updated == 0 {
                 return Err("Event not found.".into());
             }
             id
         } else {
-            transaction.execute(
-                "INSERT INTO events (name, guest_count) VALUES (?1, ?2)",
-                params![input.name.trim(), input.guest_count],
-            ).map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "INSERT INTO events (name, guest_count) VALUES (?1, ?2)",
+                    params![input.name.trim(), input.guest_count],
+                )
+                .map_err(|error| error.to_string())?;
             transaction.last_insert_rowid()
         };
 
@@ -1137,45 +1268,58 @@ impl EventStore {
             }
         }
 
-        transaction.execute(
-            "DELETE FROM meal_services WHERE event_id = ?1",
-            [event_id],
-        ).map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM meal_services WHERE event_id = ?1", [event_id])
+            .map_err(|error| error.to_string())?;
 
         for service in &input.meal_services {
-            transaction.execute(
-                "INSERT INTO meal_services
+            transaction
+                .execute(
+                    "INSERT INTO meal_services
                  (event_id, name, date_time, guest_count, position)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    event_id,
-                    service.name.trim(),
-                    service.date_time.as_deref().filter(|value| !value.trim().is_empty()),
-                    service.guest_count,
-                    service.position as i64
-                ],
-            ).map_err(|error| error.to_string())?;
+                    params![
+                        event_id,
+                        service.name.trim(),
+                        service
+                            .date_time
+                            .as_deref()
+                            .filter(|value| !value.trim().is_empty()),
+                        service.guest_count,
+                        service.position as i64
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
             let service_id = transaction.last_insert_rowid();
             for course in &service.courses {
-                transaction.execute(
-                    "INSERT INTO courses
+                transaction
+                    .execute(
+                        "INSERT INTO courses
                      (meal_service_id, name, guest_count, position)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![service_id, course.name.trim(), course.guest_count, course.position as i64],
-                ).map_err(|error| error.to_string())?;
+                        params![
+                            service_id,
+                            course.name.trim(),
+                            course.guest_count,
+                            course.position as i64
+                        ],
+                    )
+                    .map_err(|error| error.to_string())?;
                 let course_id = transaction.last_insert_rowid();
                 for entry in &course.entries {
-                    transaction.execute(
-                        "INSERT INTO event_recipe_entries
+                    transaction
+                        .execute(
+                            "INSERT INTO event_recipe_entries
                          (course_id, recipe_id, guest_count, position)
                          VALUES (?1, ?2, ?3, ?4)",
-                        params![
-                            course_id,
-                            entry.recipe_id,
-                            entry.guest_count,
-                            entry.position as i64,
-                        ],
-                    ).map_err(|error| error.to_string())?;
+                            params![
+                                course_id,
+                                entry.recipe_id,
+                                entry.guest_count,
+                                entry.position as i64,
+                            ],
+                        )
+                        .map_err(|error| error.to_string())?;
                 }
             }
         }
@@ -1185,14 +1329,17 @@ impl EventStore {
 
     pub fn list(&self) -> Result<Vec<Event>, String> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare("SELECT id FROM events")
+        let mut statement = connection
+            .prepare("SELECT id FROM events")
             .map_err(|error| error.to_string())?;
-        let ids = statement.query_map([], |row| row.get::<_, i64>(0))
+        let ids = statement
+            .query_map([], |row| row.get::<_, i64>(0))
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
 
-        let mut events = ids.into_iter()
+        let mut events = ids
+            .into_iter()
             .map(|id| Self::load(&connection, id))
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -1200,7 +1347,9 @@ impl EventStore {
             let left_range = left.date_range.as_ref();
             let right_range = right.date_range.as_ref();
             match (left_range, right_range) {
-                (Some(left_range), Some(right_range)) => left_range.start.cmp(&right_range.start)
+                (Some(left_range), Some(right_range)) => left_range
+                    .start
+                    .cmp(&right_range.start)
                     .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -1212,7 +1361,8 @@ impl EventStore {
 
     pub fn delete(&self, id: i64) -> Result<(), String> {
         let connection = self.connection()?;
-        let deleted = connection.execute("DELETE FROM events WHERE id = ?1", [id])
+        let deleted = connection
+            .execute("DELETE FROM events WHERE id = ?1", [id])
             .map_err(|error| error.to_string())?;
         if deleted == 0 {
             return Err("Event not found.".into());
@@ -1221,27 +1371,33 @@ impl EventStore {
     }
 
     fn load(connection: &Connection, id: i64) -> Result<Event, String> {
-        let (name, guest_count): (String, i64) = connection.query_row(
-            "SELECT name, guest_count FROM events WHERE id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).map_err(|error| error.to_string())?;
+        let (name, guest_count): (String, i64) = connection
+            .query_row(
+                "SELECT name, guest_count FROM events WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
 
-        let mut statement = connection.prepare(
-            "SELECT id, name, date_time, guest_count, position
+        let mut statement = connection
+            .prepare(
+                "SELECT id, name, date_time, guest_count, position
              FROM meal_services WHERE event_id = ?1
              ORDER BY CASE WHEN date_time IS NULL THEN 1 ELSE 0 END,
                       date_time ASC, position ASC",
-        ).map_err(|error| error.to_string())?;
-        let rows = statement.query_map([id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, usize>(4)?,
-            ))
-        }).map_err(|error| error.to_string())?
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, usize>(4)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
 
@@ -1251,18 +1407,22 @@ impl EventStore {
         for (service_id, name, date_time, service_guest_count, position) in rows {
             let effective_guest_count = service_guest_count.unwrap_or(guest_count);
             let course_rows = {
-                let mut course_statement = connection.prepare(
-                    "SELECT id, name, guest_count, position
+                let mut course_statement = connection
+                    .prepare(
+                        "SELECT id, name, guest_count, position
                      FROM courses WHERE meal_service_id = ?1 ORDER BY position",
-                ).map_err(|error| error.to_string())?;
-                let rows = course_statement.query_map([service_id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, usize>(3)?,
-                    ))
-                }).map_err(|error| error.to_string())?
+                    )
+                    .map_err(|error| error.to_string())?;
+                let rows = course_statement
+                    .query_map([service_id], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, usize>(3)?,
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|error| error.to_string())?;
                 rows
@@ -1326,66 +1486,75 @@ impl EventStore {
         course_id: i64,
         course_guest_count: i64,
     ) -> Result<Vec<EventRecipeEntry>, String> {
-        let mut statement = connection.prepare(
-            "SELECT e.id, e.recipe_id, e.guest_count, e.position, r.title, r.recipe_yield
+        let mut statement = connection
+            .prepare(
+                "SELECT e.id, e.recipe_id, e.guest_count, e.position, r.title, r.recipe_yield
              FROM event_recipe_entries e
              JOIN recipes r ON r.id = e.recipe_id
              WHERE e.course_id = ?1 ORDER BY e.position",
-        ).map_err(|error| error.to_string())?;
-        let rows = statement.query_map([course_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, usize>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        }).map_err(|error| error.to_string())?
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([course_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, usize>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
 
         rows.into_iter()
-            .map(|(id, recipe_id, guest_count, position, recipe_title, recipe_yield)| {
-                let effective_guest_count = guest_count.unwrap_or(course_guest_count);
-                let recipe_yield = recipe_yield.ok_or("Linked Recipe is incomplete.")?;
-                let ingredient_lines = RecipeStore::load_ingredient_lines(connection, recipe_id)?
-                    .into_iter()
-                    .enumerate()
-                    .map(|(line_position, line)| {
-                        let display_quantity = match line.quantity.as_deref() {
-                            Some(quantity) => Some(scale_quantity_for_display(
-                                quantity,
-                                recipe_yield,
-                                effective_guest_count,
-                            )?),
-                            None => None,
-                        };
-                        Ok(ScaledIngredientLine {
-                            position: line_position,
-                            ingredient: line.ingredient,
-                            display_quantity,
-                            qualitative_amount: line.qualitative_amount,
-                            unit: line.unit,
-                        })
+            .map(
+                |(id, recipe_id, guest_count, position, recipe_title, recipe_yield)| {
+                    let effective_guest_count = guest_count.unwrap_or(course_guest_count);
+                    let recipe_yield = recipe_yield.ok_or("Linked Recipe is incomplete.")?;
+                    let ingredient_lines =
+                        RecipeStore::load_ingredient_lines(connection, recipe_id)?
+                            .into_iter()
+                            .enumerate()
+                            .map(|(line_position, line)| {
+                                let display_quantity = match line.quantity.as_deref() {
+                                    Some(quantity) => Some(scale_quantity_for_display(
+                                        quantity,
+                                        recipe_yield,
+                                        effective_guest_count,
+                                    )?),
+                                    None => None,
+                                };
+                                Ok(ScaledIngredientLine {
+                                    position: line_position,
+                                    ingredient: line.ingredient,
+                                    display_quantity,
+                                    qualitative_amount: line.qualitative_amount,
+                                    unit: line.unit,
+                                })
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                    Ok(EventRecipeEntry {
+                        id,
+                        recipe_id,
+                        recipe_title,
+                        guest_count,
+                        effective_guest_count,
+                        position,
+                        ingredient_lines,
                     })
-                    .collect::<Result<Vec<_>, String>>()?;
-                Ok(EventRecipeEntry {
-                    id,
-                    recipe_id,
-                    recipe_title,
-                    guest_count,
-                    effective_guest_count,
-                    position,
-                    ingredient_lines,
-                })
-            })
+                },
+            )
             .collect()
     }
 
     fn connection(&self) -> Result<Connection, String> {
-        let connection = Connection::open(&self.database_path).map_err(|error| error.to_string())?;
-        connection.execute_batch("PRAGMA foreign_keys = ON")
+        let connection =
+            Connection::open(&self.database_path).map_err(|error| error.to_string())?;
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
             .map_err(|error| error.to_string())?;
         Ok(connection)
     }
@@ -1563,21 +1732,31 @@ fn build_shopping_list(
     meal_services: &[MealService],
 ) -> Result<ShoppingList, String> {
     let mut services = Vec::new();
-    let mut event_entries: Vec<(Ingredient, Option<String>, Option<String>, Option<IngredientUnit>)> = Vec::new();
+    let mut event_entries: Vec<(
+        Ingredient,
+        Option<String>,
+        Option<String>,
+        Option<IngredientUnit>,
+    )> = Vec::new();
 
     for service in meal_services {
         let mut service_entries = Vec::new();
         for course in &service.courses {
             for entry in &course.entries {
-                let recipe_yield: i64 = connection.query_row(
-                    "SELECT recipe_yield FROM recipes WHERE id = ?1",
-                    [entry.recipe_id],
-                    |row| row.get(0),
-                ).map_err(|error| error.to_string())?;
+                let recipe_yield: i64 = connection
+                    .query_row(
+                        "SELECT recipe_yield FROM recipes WHERE id = ?1",
+                        [entry.recipe_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
                 for line in RecipeStore::load_ingredient_lines(connection, entry.recipe_id)? {
                     if let Some(quantity) = line.quantity {
-                        let (numerator, denominator) =
-                            exact_scaled_fraction(&quantity, recipe_yield, entry.effective_guest_count)?;
+                        let (numerator, denominator) = exact_scaled_fraction(
+                            &quantity,
+                            recipe_yield,
+                            entry.effective_guest_count,
+                        )?;
                         let unit = line.unit.unwrap();
                         let item = (
                             line.ingredient,
@@ -1588,12 +1767,7 @@ fn build_shopping_list(
                         service_entries.push(item.clone());
                         event_entries.push(item);
                     } else if let Some(text) = line.qualitative_amount {
-                        let item = (
-                            line.ingredient,
-                            None,
-                            Some(text),
-                            None,
-                        );
+                        let item = (line.ingredient, None, Some(text), None);
                         service_entries.push(item.clone());
                         event_entries.push(item);
                     }
@@ -1610,11 +1784,19 @@ fn build_shopping_list(
     }
 
     let event_total = shopping_total_from_fraction_strings(&event_entries)?;
-    Ok(ShoppingList { meal_services: services, event_total })
+    Ok(ShoppingList {
+        meal_services: services,
+        event_total,
+    })
 }
 
 fn shopping_total_from_fraction_strings(
-    entries: &[(Ingredient, Option<String>, Option<String>, Option<IngredientUnit>)],
+    entries: &[(
+        Ingredient,
+        Option<String>,
+        Option<String>,
+        Option<IngredientUnit>,
+    )],
 ) -> Result<ShoppingTotal, String> {
     let mut numeric: Vec<NumericAccumulator> = Vec::new();
     let mut qualitative: Vec<ShoppingLine> = Vec::new();
@@ -1630,26 +1812,54 @@ fn shopping_total_from_fraction_strings(
             });
             continue;
         }
-        let (Some(quantity), Some(unit)) = (quantity, unit) else { continue };
+        let (Some(quantity), Some(unit)) = (quantity, unit) else {
+            continue;
+        };
         let (numerator, denominator) = quantity
             .split_once('/')
             .ok_or("Invalid shopping fraction.")?;
-        let numerator = numerator.parse::<i128>().map_err(|_| "Invalid shopping fraction.")?;
-        let denominator = denominator.parse::<i128>().map_err(|_| "Invalid shopping fraction.")?;
+        let numerator = numerator
+            .parse::<i128>()
+            .map_err(|_| "Invalid shopping fraction.")?;
+        let denominator = denominator
+            .parse::<i128>()
+            .map_err(|_| "Invalid shopping fraction.")?;
         let (key, normalized_unit, base_numerator) = match unit.kind {
             IngredientUnitKind::Mass => {
-                let base = if unit.value == "kg" { numerator * 1000 } else { numerator };
+                let base = if unit.value == "kg" {
+                    numerator * 1000
+                } else {
+                    numerator
+                };
                 (
                     format!("mass:{}", ingredient.id),
-                    IngredientUnit { kind: unit.kind, value: if unit.value == "kg" { "kg".into() } else { "g".into() } },
+                    IngredientUnit {
+                        kind: unit.kind,
+                        value: if unit.value == "kg" {
+                            "kg".into()
+                        } else {
+                            "g".into()
+                        },
+                    },
                     base,
                 )
             }
             IngredientUnitKind::Volume => {
-                let base = if unit.value == "l" { numerator * 1000 } else { numerator };
+                let base = if unit.value == "l" {
+                    numerator * 1000
+                } else {
+                    numerator
+                };
                 (
                     format!("volume:{}", ingredient.id),
-                    IngredientUnit { kind: unit.kind, value: if unit.value == "l" { "l".into() } else { "ml".into() } },
+                    IngredientUnit {
+                        kind: unit.kind,
+                        value: if unit.value == "l" {
+                            "l".into()
+                        } else {
+                            "ml".into()
+                        },
+                    },
                     base,
                 )
             }
@@ -1659,8 +1869,15 @@ fn shopping_total_from_fraction_strings(
                 numerator,
             ),
             IngredientUnitKind::CustomCount => (
-                format!("count:custom:{}:{}", normalize_label(&unit.value), ingredient.id),
-                IngredientUnit { kind: unit.kind, value: unit.value.trim().to_owned() },
+                format!(
+                    "count:custom:{}:{}",
+                    normalize_label(&unit.value),
+                    ingredient.id
+                ),
+                IngredientUnit {
+                    kind: unit.kind,
+                    value: unit.value.trim().to_owned(),
+                },
                 numerator,
             ),
         };
@@ -1694,13 +1911,25 @@ fn shopping_total_from_fraction_strings(
                         .checked_mul(1000)
                         .ok_or("Scaled ingredient quantity is too large.")?;
                     (
-                        Some(format_exact_fraction(accumulator.numerator, kg_denominator)?),
-                        Some(IngredientUnit { kind: accumulator.unit.kind, value: "kg".into() }),
+                        Some(format_exact_fraction(
+                            accumulator.numerator,
+                            kg_denominator,
+                        )?),
+                        Some(IngredientUnit {
+                            kind: accumulator.unit.kind,
+                            value: "kg".into(),
+                        }),
                     )
                 } else {
                     (
-                        Some(format_exact_fraction(accumulator.numerator, accumulator.denominator)?),
-                        Some(IngredientUnit { kind: accumulator.unit.kind, value: "g".into() }),
+                        Some(format_exact_fraction(
+                            accumulator.numerator,
+                            accumulator.denominator,
+                        )?),
+                        Some(IngredientUnit {
+                            kind: accumulator.unit.kind,
+                            value: "g".into(),
+                        }),
                     )
                 }
             }
@@ -1715,18 +1944,33 @@ fn shopping_total_from_fraction_strings(
                         .checked_mul(1000)
                         .ok_or("Scaled ingredient quantity is too large.")?;
                     (
-                        Some(format_exact_fraction(accumulator.numerator, litre_denominator)?),
-                        Some(IngredientUnit { kind: accumulator.unit.kind, value: "l".into() }),
+                        Some(format_exact_fraction(
+                            accumulator.numerator,
+                            litre_denominator,
+                        )?),
+                        Some(IngredientUnit {
+                            kind: accumulator.unit.kind,
+                            value: "l".into(),
+                        }),
                     )
                 } else {
                     (
-                        Some(format_exact_fraction(accumulator.numerator, accumulator.denominator)?),
-                        Some(IngredientUnit { kind: accumulator.unit.kind, value: "ml".into() }),
+                        Some(format_exact_fraction(
+                            accumulator.numerator,
+                            accumulator.denominator,
+                        )?),
+                        Some(IngredientUnit {
+                            kind: accumulator.unit.kind,
+                            value: "ml".into(),
+                        }),
                     )
                 }
             }
             _ => (
-                Some(format_exact_fraction(accumulator.numerator, accumulator.denominator)?),
+                Some(format_exact_fraction(
+                    accumulator.numerator,
+                    accumulator.denominator,
+                )?),
                 Some(accumulator.unit),
             ),
         };
@@ -1738,7 +1982,10 @@ fn shopping_total_from_fraction_strings(
             unit,
         });
     }
-    Ok(ShoppingTotal { numeric_lines, qualitative_lines: qualitative })
+    Ok(ShoppingTotal {
+        numeric_lines,
+        qualitative_lines: qualitative,
+    })
 }
 
 fn scale_quantity_for_display(
@@ -1815,6 +2062,25 @@ fn save_settings(
     };
     store.save(settings)?;
     Ok(settings)
+}
+
+fn library_database_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())
+        .map(|data_dir| data_dir.join("settings.sqlite"))
+}
+
+#[tauri::command]
+fn save_library_backup(output_path: String, app: tauri::AppHandle) -> Result<(), String> {
+    let database_path = library_database_path(&app)?;
+    save_library_backup_file(&database_path, &std::path::PathBuf::from(output_path))
+}
+
+#[tauri::command]
+fn restore_library_backup(input_path: String, app: tauri::AppHandle) -> Result<(), String> {
+    let database_path = library_database_path(&app)?;
+    restore_library_backup_file(&database_path, &std::path::PathBuf::from(input_path))
 }
 
 #[tauri::command]
@@ -1936,7 +2202,10 @@ fn pdf_decimal(quantity: &str, language: &str) -> String {
         let Ok(digit) = digit.to_digit(10).ok_or("invalid").map(i128::from) else {
             return quantity.to_string();
         };
-        let Some(next_numerator) = numerator.checked_mul(10).and_then(|value| value.checked_add(digit)) else {
+        let Some(next_numerator) = numerator
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(digit))
+        else {
             return quantity.to_string();
         };
         let Some(next_denominator) = denominator.checked_mul(10) else {
@@ -1945,7 +2214,8 @@ fn pdf_decimal(quantity: &str, language: &str) -> String {
         numerator = next_numerator;
         denominator = next_denominator;
     }
-    let Some(rounded) = numerator.checked_mul(200)
+    let Some(rounded) = numerator
+        .checked_mul(200)
         .and_then(|value| value.checked_add(denominator))
         .and_then(|value| denominator.checked_mul(2).map(|double| value / double))
     else {
@@ -1960,7 +2230,11 @@ fn pdf_decimal(quantity: &str, language: &str) -> String {
     } else {
         format!("{whole}.{remainder:02}")
     };
-    if language == "fr" { decimal.replace('.', ",") } else { decimal }
+    if language == "fr" {
+        decimal.replace('.', ",")
+    } else {
+        decimal
+    }
 }
 
 #[tauri::command]
@@ -1970,8 +2244,7 @@ fn export_recipe_pdf(
     output_path: String,
     store: State<'_, RecipeStore>,
 ) -> Result<(), String> {
-    let connection = store.connection()
-        .map_err(|error| error.to_string())?;
+    let connection = store.connection().map_err(|error| error.to_string())?;
 
     export_recipe_pdf_to_connection(&connection, recipe_id, &language, &output_path)
 }
@@ -1982,38 +2255,50 @@ fn export_recipe_pdf_to_connection(
     language: &str,
     output_path: &str,
 ) -> Result<(), String> {
-    let (title, description, recipe_yield): (String, Option<String>, Option<i64>) =
-        connection.query_row(
+    let (title, description, recipe_yield): (String, Option<String>, Option<i64>) = connection
+        .query_row(
             "SELECT title, description, recipe_yield FROM recipes WHERE id = ?1",
             [recipe_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).map_err(|error| error.to_string())?;
+        )
+        .map_err(|error| error.to_string())?;
     let yield_count = recipe_yield.ok_or("This Recipe is incomplete.")?;
     let lines = RecipeStore::load_ingredient_lines(connection, recipe_id)?;
     if yield_count <= 0 || lines.is_empty() {
         return Err("This Recipe is incomplete.".into());
     }
     let mut steps = Vec::new();
-    let mut statement = connection.prepare(
-        "SELECT text FROM recipe_steps WHERE recipe_id = ?1 ORDER BY position",
-    ).map_err(|error| error.to_string())?;
-    for row in statement.query_map([recipe_id], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())? {
+    let mut statement = connection
+        .prepare("SELECT text FROM recipe_steps WHERE recipe_id = ?1 ORDER BY position")
+        .map_err(|error| error.to_string())?;
+    for row in statement
+        .query_map([recipe_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?
+    {
         steps.push(row.map_err(|error| error.to_string())?);
     }
 
     let french = language == "fr";
     let title_label = if french { "Recette" } else { "Recipe" };
     let yield_label = if french { "Rendement" } else { "Yield" };
-    let ingredients_label = if french { "Ingrédients" } else { "Ingredients" };
-    let preparation_label = if french { "Préparation" } else { "Preparation" };
+    let ingredients_label = if french {
+        "Ingrédients"
+    } else {
+        "Ingredients"
+    };
+    let preparation_label = if french {
+        "Préparation"
+    } else {
+        "Preparation"
+    };
     let servings_label = if french { "parts" } else { "servings" };
-    let mut text_lines = vec![
-        title_label.to_string(),
-        title.clone(),
-    ];
+    let mut text_lines = vec![title_label.to_string(), title.clone()];
     if let Some(description) = description {
-        text_lines.push(if french { "Description".into() } else { "Description".into() });
+        text_lines.push(if french {
+            "Description".into()
+        } else {
+            "Description".into()
+        });
         text_lines.push(description);
     }
     text_lines.push(format!("{yield_label}: {yield_count} {servings_label}"));
@@ -2023,7 +2308,11 @@ fn export_recipe_pdf_to_connection(
             qualitative.clone()
         } else if let Some(quantity) = &line.quantity {
             if let Some(unit) = &line.unit {
-                format!("{} {}", pdf_decimal(quantity, language), pdf_unit_label(unit, language))
+                format!(
+                    "{} {}",
+                    pdf_decimal(quantity, language),
+                    pdf_unit_label(unit, language)
+                )
             } else {
                 pdf_decimal(quantity, language)
             }
@@ -2054,8 +2343,7 @@ fn export_event_recipe_pdf(
     output_path: String,
     store: State<'_, RecipeStore>,
 ) -> Result<(), String> {
-    let connection = store.connection()
-        .map_err(|error| error.to_string())?;
+    let connection = store.connection().map_err(|error| error.to_string())?;
 
     export_event_recipe_pdf_to_connection(&connection, entry_id, &language, &output_path)
 }
@@ -2075,8 +2363,17 @@ fn export_event_recipe_pdf_to_connection(
         description,
         recipe_yield,
         guest_count,
-    ): (String, String, String, i64, String, Option<String>, Option<i64>, i64) =
-        connection.query_row(
+    ): (
+        String,
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        i64,
+    ) = connection
+        .query_row(
             "SELECT events.name, meal_services.name, courses.name, recipes.id, recipes.title,
                     recipes.description, recipes.recipe_yield,
                     COALESCE(event_recipe_entries.guest_count, courses.guest_count,
@@ -2088,17 +2385,20 @@ fn export_event_recipe_pdf_to_connection(
              JOIN recipes ON recipes.id = event_recipe_entries.recipe_id
              WHERE event_recipe_entries.id = ?1",
             [entry_id],
-            |row| Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-            )),
-        ).map_err(|error| error.to_string())?;
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .map_err(|error| error.to_string())?;
     let recipe_yield = recipe_yield.ok_or("This Recipe is incomplete.")?;
     if recipe_yield <= 0 {
         return Err("This Recipe is incomplete.".into());
@@ -2109,11 +2409,13 @@ fn export_event_recipe_pdf_to_connection(
         return Err("This Recipe is incomplete.".into());
     }
     let mut steps = Vec::new();
-    let mut statement = connection.prepare(
-        "SELECT text FROM recipe_steps WHERE recipe_id = ?1 ORDER BY position",
-    ).map_err(|error| error.to_string())?;
-    for row in statement.query_map([recipe_id], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())? {
+    let mut statement = connection
+        .prepare("SELECT text FROM recipe_steps WHERE recipe_id = ?1 ORDER BY position")
+        .map_err(|error| error.to_string())?;
+    for row in statement
+        .query_map([recipe_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?
+    {
         steps.push(row.map_err(|error| error.to_string())?);
     }
 
@@ -2124,8 +2426,16 @@ fn export_event_recipe_pdf_to_connection(
     let recipe_label = if french { "Recette" } else { "Recipe" };
     let guests_label = if french { "Invités" } else { "Guests" };
     let servings_label = if french { "parts" } else { "servings" };
-    let ingredients_label = if french { "Ingrédients" } else { "Ingredients" };
-    let preparation_label = if french { "Préparation" } else { "Preparation" };
+    let ingredients_label = if french {
+        "Ingrédients"
+    } else {
+        "Ingredients"
+    };
+    let preparation_label = if french {
+        "Préparation"
+    } else {
+        "Preparation"
+    };
     let mut text_lines = vec![
         format!("{event_label}: {event_name}"),
         format!("{service_label}: {service_name}"),
@@ -2144,7 +2454,11 @@ fn export_event_recipe_pdf_to_connection(
         } else if let Some(quantity) = &line.quantity {
             let scaled = scale_quantity_for_display(quantity, recipe_yield, guest_count)?;
             if let Some(unit) = &line.unit {
-                format!("{} {}", pdf_decimal(&scaled, language), pdf_unit_label(unit, language))
+                format!(
+                    "{} {}",
+                    pdf_decimal(&scaled, language),
+                    pdf_unit_label(unit, language)
+                )
             } else {
                 pdf_decimal(&scaled, language)
             }
@@ -2174,8 +2488,7 @@ fn export_event_pdf(
     output_path: String,
     store: State<'_, EventStore>,
 ) -> Result<(), String> {
-    let connection = store.connection()
-        .map_err(|error| error.to_string())?;
+    let connection = store.connection().map_err(|error| error.to_string())?;
 
     export_event_pdf_to_connection(&connection, event_id, &language, &output_path)
 }
@@ -2195,14 +2508,26 @@ fn export_event_pdf_to_connection(
     let service_label = if french { "Service" } else { "Meal service" };
     let course_label = if french { "Cours" } else { "Course" };
     let recipe_label = if french { "Recette" } else { "Recipe" };
-    let no_services_label = if french { "Aucun service repas" } else { "No Meal services" };
-    let no_entries_label = if french { "Aucune recette prévue" } else { "No Recipe entries" };
+    let no_services_label = if french {
+        "Aucun service repas"
+    } else {
+        "No Meal services"
+    };
+    let no_entries_label = if french {
+        "Aucune recette prévue"
+    } else {
+        "No Recipe entries"
+    };
     let no_ingredients_label = if french {
         "Aucun ingrédient nécessaire"
     } else {
         "No ingredients required"
     };
-    let shopping_label = if french { "Liste de courses" } else { "Shopping list" };
+    let shopping_label = if french {
+        "Liste de courses"
+    } else {
+        "Shopping list"
+    };
     let subtotal_label = if french { "Sous-total" } else { "Subtotal" };
     let event_total_label = if french {
         "Total combiné de l’événement"
@@ -2270,11 +2595,18 @@ fn append_pdf_shopping_lines(
     language: &str,
 ) -> Result<bool, String> {
     for line in numeric_lines {
-        let amount = line.display_quantity.as_deref()
+        let amount = line
+            .display_quantity
+            .as_deref()
             .ok_or("Numeric shopping totals require a quantity.")?;
         let amount = pdf_decimal(amount, language);
         let text = if let Some(unit) = &line.unit {
-            format!("{}: {} {}", line.ingredient.name, amount, pdf_unit_label(unit, language))
+            format!(
+                "{}: {} {}",
+                line.ingredient.name,
+                amount,
+                pdf_unit_label(unit, language)
+            )
         } else {
             format!("{}: {}", line.ingredient.name, amount)
         };
@@ -2284,7 +2616,8 @@ fn append_pdf_shopping_lines(
         text_lines.push(format!(
             "{}: {}",
             line.ingredient.name,
-            line.qualitative_amount.as_deref()
+            line.qualitative_amount
+                .as_deref()
                 .ok_or("Qualitative shopping totals require an amount.")?
         ));
     }
@@ -2360,6 +2693,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
+            save_library_backup,
+            restore_library_backup,
             list_recipes,
             list_archived_recipes,
             save_recipe,
@@ -2389,6 +2724,110 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backs_up_and_restores_the_complete_local_library() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("library.sqlite");
+        let backup_path = temporary_directory.path().join("library.recettes");
+
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Ingredient");
+        let bread = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Bread".into(),
+                description: Some("Baked".into()),
+                recipe_yield: Some(4),
+                prep_time_minutes: Some(10),
+                cook_time_minutes: Some(30),
+                steps: vec!["Mix".into(), "Bake".into()],
+                tags: vec!["basic".into()],
+                ingredient_lines: vec![RecipeIngredientLineInput {
+                    ingredient_id: flour.id,
+                    quantity: Some("500".into()),
+                    qualitative_amount: None,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::Mass,
+                        value: "g".into(),
+                    }),
+                }],
+            })
+            .expect("save Recipe");
+        recipe_store
+            .archive_ingredient(flour.id)
+            .expect("archive Ingredient");
+        event_store
+            .save(EventInput {
+                id: None,
+                name: "Dinner".into(),
+                guest_count: 8,
+                meal_services: vec![MealServiceInput {
+                    id: None,
+                    name: "Supper".into(),
+                    date_time: Some("2026-12-02T19:00:00".into()),
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Main".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![EventRecipeEntryInput {
+                            id: None,
+                            recipe_id: bread.id,
+                            guest_count: None,
+                            position: 0,
+                        }],
+                    }],
+                }],
+            })
+            .expect("save Event");
+
+        save_library_backup_file(&database_path, &backup_path).expect("save backup");
+
+        let connection = Connection::open(&database_path).expect("open library");
+        connection
+            .execute_batch(
+                "DELETE FROM event_recipe_entries;
+             DELETE FROM courses;
+             DELETE FROM meal_services;
+             DELETE FROM events;
+             DELETE FROM recipe_ingredient_lines;
+             DELETE FROM recipe_steps;
+             DELETE FROM recipe_tags;
+             DELETE FROM recipes;
+             DELETE FROM ingredients;",
+            )
+            .expect("clear library");
+        drop(connection);
+
+        restore_library_backup_file(&database_path, &backup_path).expect("restore backup");
+
+        let restored_recipes = RecipeStore::new(&database_path)
+            .list(None)
+            .expect("list restored Recipes");
+        assert_eq!(restored_recipes.len(), 1);
+        assert_eq!(restored_recipes[0].title, "Bread");
+        assert!(
+            restored_recipes[0].ingredient_lines[0]
+                .ingredient
+                .is_archived
+        );
+        assert_eq!(
+            EventStore::new(&database_path)
+                .list()
+                .expect("list restored Events")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn exports_event_scaled_recipe_pdf_with_context_and_authored_instructions() {
         let temporary_directory = tempfile::tempdir().expect("create temporary directory");
         let database_path = temporary_directory.path().join("settings.sqlite");
@@ -2397,60 +2836,66 @@ mod tests {
         recipe_store.initialize().expect("initialize recipes");
         event_store.initialize().expect("initialize events");
 
-        let flour = recipe_store.create_ingredient("Flour").expect("create Flour");
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
         let salt = recipe_store.create_ingredient("Salt").expect("create Salt");
-        let recipe = recipe_store.save(RecipeInput {
-            id: None,
-            title: "Pain français".into(),
-            description: None,
-            recipe_yield: Some(4),
-            prep_time_minutes: None,
-            cook_time_minutes: None,
-            steps: vec!["Mixer la pâte".into(), "Cuire pendant 30 minutes".into()],
-            tags: vec![],
-            ingredient_lines: vec![
-                RecipeIngredientLineInput {
-                    ingredient_id: flour.id,
-                    quantity: Some("1".into()),
-                    qualitative_amount: None,
-                    unit: Some(IngredientUnit {
-                        kind: IngredientUnitKind::Mass,
-                        value: "kg".into(),
-                    }),
-                },
-                RecipeIngredientLineInput {
-                    ingredient_id: salt.id,
-                    quantity: None,
-                    qualitative_amount: Some("au goût".into()),
-                    unit: None,
-                },
-            ],
-        }).expect("save complete Recipe");
-
-        let event = event_store.save(EventInput {
-            id: None,
-            name: "Dîner d’été".into(),
-            guest_count: 8,
-            meal_services: vec![MealServiceInput {
+        let recipe = recipe_store
+            .save(RecipeInput {
                 id: None,
-                name: "Dîner".into(),
-                date_time: None,
-                guest_count: None,
-                position: 0,
-                courses: vec![CourseInput {
+                title: "Pain français".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec!["Mixer la pâte".into(), "Cuire pendant 30 minutes".into()],
+                tags: vec![],
+                ingredient_lines: vec![
+                    RecipeIngredientLineInput {
+                        ingredient_id: flour.id,
+                        quantity: Some("1".into()),
+                        qualitative_amount: None,
+                        unit: Some(IngredientUnit {
+                            kind: IngredientUnitKind::Mass,
+                            value: "kg".into(),
+                        }),
+                    },
+                    RecipeIngredientLineInput {
+                        ingredient_id: salt.id,
+                        quantity: None,
+                        qualitative_amount: Some("au goût".into()),
+                        unit: None,
+                    },
+                ],
+            })
+            .expect("save complete Recipe");
+
+        let event = event_store
+            .save(EventInput {
+                id: None,
+                name: "Dîner d’été".into(),
+                guest_count: 8,
+                meal_services: vec![MealServiceInput {
                     id: None,
-                    name: "Plat".into(),
+                    name: "Dîner".into(),
+                    date_time: None,
                     guest_count: None,
                     position: 0,
-                    entries: vec![EventRecipeEntryInput {
+                    courses: vec![CourseInput {
                         id: None,
-                        recipe_id: recipe.id,
-                        guest_count: Some(6),
+                        name: "Plat".into(),
+                        guest_count: None,
                         position: 0,
+                        entries: vec![EventRecipeEntryInput {
+                            id: None,
+                            recipe_id: recipe.id,
+                            guest_count: Some(6),
+                            position: 0,
+                        }],
                     }],
                 }],
-            }],
-        }).expect("save Event");
+            })
+            .expect("save Event");
         let entry_id = event.meal_services[0].courses[0].entries[0].id;
         let output_path = temporary_directory.path().join("event-recipe.pdf");
         let connection = recipe_store.connection().expect("open test database");
@@ -2459,12 +2904,18 @@ mod tests {
             entry_id,
             "fr",
             output_path.to_string_lossy().as_ref(),
-        ).expect("export Event-scaled Recipe PDF");
+        )
+        .expect("export Event-scaled Recipe PDF");
 
         let pdf = std::fs::read(output_path).expect("read PDF");
         let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
             .expect("parse exported PDF");
-        let text = parsed.extract_text().into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let text = parsed
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("Dîner d’été"));
         assert!(text.contains("Événement"));
         assert!(text.contains("Service"));
@@ -2477,7 +2928,9 @@ mod tests {
         assert!(text.contains("Flour: 1,5 kg"));
         assert!(text.contains("Salt: au goût"));
         assert!(text.find("Flour:").unwrap() < text.find("Salt:").unwrap());
-        assert!(text.find("Mixer la pâte").unwrap() < text.find("Cuire pendant 30 minutes").unwrap());
+        assert!(
+            text.find("Mixer la pâte").unwrap() < text.find("Cuire pendant 30 minutes").unwrap()
+        );
     }
 
     #[test]
@@ -2489,80 +2942,86 @@ mod tests {
         recipe_store.initialize().expect("initialize recipes");
         event_store.initialize().expect("initialize events");
 
-        let flour = recipe_store.create_ingredient("Flour").expect("create Flour");
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
         let salt = recipe_store.create_ingredient("Salt").expect("create Salt");
-        let recipe = recipe_store.save(RecipeInput {
-            id: None,
-            title: "Bread".into(),
-            description: None,
-            recipe_yield: Some(4),
-            prep_time_minutes: None,
-            cook_time_minutes: None,
-            steps: vec!["PRIVATE METHOD".into()],
-            tags: vec![],
-            ingredient_lines: vec![
-                RecipeIngredientLineInput {
-                    ingredient_id: flour.id,
-                    quantity: Some("1".into()),
-                    qualitative_amount: None,
-                    unit: Some(IngredientUnit {
-                        kind: IngredientUnitKind::Mass,
-                        value: "kg".into(),
-                    }),
-                },
-                RecipeIngredientLineInput {
-                    ingredient_id: salt.id,
-                    quantity: None,
-                    qualitative_amount: Some("to taste".into()),
-                    unit: None,
-                },
-            ],
-        }).expect("save complete Recipe");
-        let event = event_store.save(EventInput {
-            id: None,
-            name: "Spring dinner".into(),
-            guest_count: 10,
-            meal_services: vec![
-                MealServiceInput {
-                    id: None,
-                    name: "Brunch".into(),
-                    date_time: None,
-                    guest_count: None,
-                    position: 0,
-                    courses: vec![CourseInput {
+        let recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Bread".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec!["PRIVATE METHOD".into()],
+                tags: vec![],
+                ingredient_lines: vec![
+                    RecipeIngredientLineInput {
+                        ingredient_id: flour.id,
+                        quantity: Some("1".into()),
+                        qualitative_amount: None,
+                        unit: Some(IngredientUnit {
+                            kind: IngredientUnitKind::Mass,
+                            value: "kg".into(),
+                        }),
+                    },
+                    RecipeIngredientLineInput {
+                        ingredient_id: salt.id,
+                        quantity: None,
+                        qualitative_amount: Some("to taste".into()),
+                        unit: None,
+                    },
+                ],
+            })
+            .expect("save complete Recipe");
+        let event = event_store
+            .save(EventInput {
+                id: None,
+                name: "Spring dinner".into(),
+                guest_count: 10,
+                meal_services: vec![
+                    MealServiceInput {
                         id: None,
-                        name: "First course".into(),
+                        name: "Brunch".into(),
+                        date_time: None,
                         guest_count: None,
                         position: 0,
-                        entries: vec![EventRecipeEntryInput {
+                        courses: vec![CourseInput {
                             id: None,
-                            recipe_id: recipe.id,
-                            guest_count: Some(8),
-                            position: 0,
-                        }],
-                    }],
-                },
-                MealServiceInput {
-                    id: None,
-                    name: "Dinner".into(),
-                    date_time: None,
-                    guest_count: Some(6),
-                    position: 1,
-                    courses: vec![CourseInput {
-                        id: None,
-                        name: "Main course".into(),
-                        guest_count: None,
-                        position: 0,
-                        entries: vec![EventRecipeEntryInput {
-                            id: None,
-                            recipe_id: recipe.id,
+                            name: "First course".into(),
                             guest_count: None,
                             position: 0,
+                            entries: vec![EventRecipeEntryInput {
+                                id: None,
+                                recipe_id: recipe.id,
+                                guest_count: Some(8),
+                                position: 0,
+                            }],
                         }],
-                    }],
-                },
-            ],
-        }).expect("save Event");
+                    },
+                    MealServiceInput {
+                        id: None,
+                        name: "Dinner".into(),
+                        date_time: None,
+                        guest_count: Some(6),
+                        position: 1,
+                        courses: vec![CourseInput {
+                            id: None,
+                            name: "Main course".into(),
+                            guest_count: None,
+                            position: 0,
+                            entries: vec![EventRecipeEntryInput {
+                                id: None,
+                                recipe_id: recipe.id,
+                                guest_count: None,
+                                position: 0,
+                            }],
+                        }],
+                    },
+                ],
+            })
+            .expect("save Event");
 
         let output_path = temporary_directory.path().join("event.pdf");
         let connection = recipe_store.connection().expect("open test database");
@@ -2571,12 +3030,18 @@ mod tests {
             event.id,
             "en",
             output_path.to_string_lossy().as_ref(),
-        ).expect("export Event planning PDF");
+        )
+        .expect("export Event planning PDF");
 
         let pdf = std::fs::read(output_path).expect("read PDF");
         let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
             .expect("parse exported PDF");
-        let text = parsed.extract_text().into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let text = parsed
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("Spring dinner"));
         assert!(text.contains("Brunch"));
         assert!(text.contains("First course"));
@@ -2602,25 +3067,27 @@ mod tests {
         recipe_store.initialize().expect("initialize recipes");
         event_store.initialize().expect("initialize events");
 
-        let event = event_store.save(EventInput {
-            id: None,
-            name: "Goûter".into(),
-            guest_count: 4,
-            meal_services: vec![MealServiceInput {
+        let event = event_store
+            .save(EventInput {
                 id: None,
-                name: "Collation".into(),
-                date_time: None,
-                guest_count: None,
-                position: 0,
-                courses: vec![CourseInput {
+                name: "Goûter".into(),
+                guest_count: 4,
+                meal_services: vec![MealServiceInput {
                     id: None,
-                    name: "Dessert".into(),
+                    name: "Collation".into(),
+                    date_time: None,
                     guest_count: None,
                     position: 0,
-                    entries: vec![],
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Dessert".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![],
+                    }],
                 }],
-            }],
-        }).expect("save incomplete Event");
+            })
+            .expect("save incomplete Event");
 
         let output_path = temporary_directory.path().join("empty-event.pdf");
         let connection = recipe_store.connection().expect("open test database");
@@ -2629,12 +3096,18 @@ mod tests {
             event.id,
             "fr",
             output_path.to_string_lossy().as_ref(),
-        ).expect("export incomplete Event");
+        )
+        .expect("export incomplete Event");
 
         let pdf = std::fs::read(output_path).expect("read PDF");
         let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
             .expect("parse exported PDF");
-        let text = parsed.extract_text().into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let text = parsed
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("Événement: Goûter"));
         assert!(text.contains("Service: Collation"));
         assert!(text.contains("Cours: Dessert"));
@@ -2651,35 +3124,39 @@ mod tests {
         let recipe_store = RecipeStore::new(&database_path);
         recipe_store.initialize().expect("initialize recipes");
 
-        let flour = recipe_store.create_ingredient("Flour").expect("create Flour");
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
         let salt = recipe_store.create_ingredient("Salt").expect("create Salt");
-        let recipe = recipe_store.save(RecipeInput {
-            id: None,
-            title: "Pain français".into(),
-            description: Some("Une miche quotidienne".into()),
-            recipe_yield: Some(4),
-            prep_time_minutes: None,
-            cook_time_minutes: None,
-            steps: vec!["Mix ingredients".into(), "Bake for 30 minutes".into()],
-            tags: vec![],
-            ingredient_lines: vec![
-                RecipeIngredientLineInput {
-                    ingredient_id: flour.id,
-                    quantity: Some("500".into()),
-                    qualitative_amount: None,
-                    unit: Some(IngredientUnit {
-                        kind: IngredientUnitKind::Mass,
-                        value: "g".into(),
-                    }),
-                },
-                RecipeIngredientLineInput {
-                    ingredient_id: salt.id,
-                    quantity: None,
-                    qualitative_amount: Some("to taste".into()),
-                    unit: None,
-                },
-            ],
-        }).expect("save complete Recipe");
+        let recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Pain français".into(),
+                description: Some("Une miche quotidienne".into()),
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec!["Mix ingredients".into(), "Bake for 30 minutes".into()],
+                tags: vec![],
+                ingredient_lines: vec![
+                    RecipeIngredientLineInput {
+                        ingredient_id: flour.id,
+                        quantity: Some("500".into()),
+                        qualitative_amount: None,
+                        unit: Some(IngredientUnit {
+                            kind: IngredientUnitKind::Mass,
+                            value: "g".into(),
+                        }),
+                    },
+                    RecipeIngredientLineInput {
+                        ingredient_id: salt.id,
+                        quantity: None,
+                        qualitative_amount: Some("to taste".into()),
+                        unit: None,
+                    },
+                ],
+            })
+            .expect("save complete Recipe");
 
         let output_path = temporary_directory.path().join("recipe.pdf");
         let connection = recipe_store.connection().expect("open test database");
@@ -2688,13 +3165,15 @@ mod tests {
             recipe.id,
             "fr",
             output_path.to_string_lossy().as_ref(),
-        ).expect("export PDF");
+        )
+        .expect("export PDF");
 
         let pdf = std::fs::read(output_path).expect("read PDF");
         assert!(pdf.starts_with(b"%PDF-"));
         let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
             .expect("parse exported PDF");
-        let pdf_text = parsed.extract_text()
+        let pdf_text = parsed
+            .extract_text()
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -2704,7 +3183,10 @@ mod tests {
         assert!(pdf_text.contains("Une miche quotidienne"));
         assert!(pdf_text.contains("4 parts"));
         assert!(pdf_text.find("Flour").unwrap() < pdf_text.find("Salt").unwrap());
-        assert!(pdf_text.find("Mix ingredients").unwrap() < pdf_text.find("Bake for 30 minutes").unwrap());
+        assert!(
+            pdf_text.find("Mix ingredients").unwrap()
+                < pdf_text.find("Bake for 30 minutes").unwrap()
+        );
     }
 
     #[test]
@@ -2719,9 +3201,7 @@ mod tests {
         let flour = recipe_store
             .create_ingredient("Flour")
             .expect("create flour");
-        let salt = recipe_store
-            .create_ingredient("Salt")
-            .expect("create salt");
+        let salt = recipe_store.create_ingredient("Salt").expect("create salt");
         let recipe = recipe_store
             .save(RecipeInput {
                 id: None,
@@ -2801,11 +3281,34 @@ mod tests {
             .expect("save Event");
 
         assert_eq!(saved.shopping_list.meal_services.len(), 2);
-        assert_eq!(saved.shopping_list.meal_services[0].numeric_lines[0].display_quantity, Some("1".into()));
-        assert_eq!(saved.shopping_list.meal_services[0].numeric_lines[0].unit.as_ref().unwrap().value, "kg");
-        assert_eq!(saved.shopping_list.meal_services[0].qualitative_lines[0].qualitative_amount, Some("to taste".into()));
-        assert_eq!(saved.shopping_list.event_total.numeric_lines[0].display_quantity, Some("2".into()));
-        assert_eq!(saved.shopping_list.event_total.numeric_lines[0].unit.as_ref().unwrap().value, "kg");
+        assert_eq!(
+            saved.shopping_list.meal_services[0].numeric_lines[0].display_quantity,
+            Some("1".into())
+        );
+        assert_eq!(
+            saved.shopping_list.meal_services[0].numeric_lines[0]
+                .unit
+                .as_ref()
+                .unwrap()
+                .value,
+            "kg"
+        );
+        assert_eq!(
+            saved.shopping_list.meal_services[0].qualitative_lines[0].qualitative_amount,
+            Some("to taste".into())
+        );
+        assert_eq!(
+            saved.shopping_list.event_total.numeric_lines[0].display_quantity,
+            Some("2".into())
+        );
+        assert_eq!(
+            saved.shopping_list.event_total.numeric_lines[0]
+                .unit
+                .as_ref()
+                .unwrap()
+                .value,
+            "kg"
+        );
         assert_eq!(saved.shopping_list.event_total.qualitative_lines.len(), 2);
     }
 
@@ -2834,10 +3337,10 @@ mod tests {
                         courses: vec![CourseInput {
                             id: None,
                             name: "Starter".into(),
-                        guest_count: Some(10),
-                        position: 0,
-                        entries: vec![],
-                    }],
+                            guest_count: Some(10),
+                            position: 0,
+                            entries: vec![],
+                        }],
                     },
                     MealServiceInput {
                         id: None,
@@ -2865,9 +3368,7 @@ mod tests {
         assert_eq!(saved.meal_services[1].effective_guest_count, 8);
 
         let reopened_store = EventStore::new(&database_path);
-        let reopened = reopened_store
-            .list()
-            .expect("list Events");
+        let reopened = reopened_store.list().expect("list Events");
         assert_eq!(reopened, vec![saved]);
     }
 
@@ -2957,15 +3458,28 @@ mod tests {
         assert_eq!(course.entries[0].recipe_id, recipe.id);
         assert_eq!(course.entries[0].recipe_title, "Bread");
         assert_eq!(course.entries[0].effective_guest_count, 8);
-        assert_eq!(course.entries[0].ingredient_lines[0].display_quantity.as_deref(), Some("2.5"));
-        assert_eq!(course.entries[0].ingredient_lines[1].qualitative_amount.as_deref(), Some("to taste"));
+        assert_eq!(
+            course.entries[0].ingredient_lines[0]
+                .display_quantity
+                .as_deref(),
+            Some("2.5")
+        );
+        assert_eq!(
+            course.entries[0].ingredient_lines[1]
+                .qualitative_amount
+                .as_deref(),
+            Some("to taste")
+        );
         assert_eq!(course.entries[1].effective_guest_count, 2);
-        assert_eq!(course.entries[1].ingredient_lines[0].display_quantity.as_deref(), Some("0.63"));
+        assert_eq!(
+            course.entries[1].ingredient_lines[0]
+                .display_quantity
+                .as_deref(),
+            Some("0.63")
+        );
         assert_ne!(course.entries[0].id, course.entries[1].id);
 
-        let reopened = EventStore::new(&database_path)
-            .list()
-            .expect("list Events");
+        let reopened = EventStore::new(&database_path).list().expect("list Events");
         assert_eq!(reopened, vec![saved]);
     }
 
@@ -3285,42 +3799,86 @@ mod tests {
 
         assert!(store.delete_archived_recipe(recipe.id).is_err());
         store.archive_recipe(recipe.id).expect("archive Recipe");
-        assert!(store.list(Some("Bread")).expect("search active Recipes").is_empty());
-        let archived_recipes = store.list_archived_recipes(Some("Bread")).expect("list archived Recipes");
+        assert!(store
+            .list(Some("Bread"))
+            .expect("search active Recipes")
+            .is_empty());
+        let archived_recipes = store
+            .list_archived_recipes(Some("Bread"))
+            .expect("list archived Recipes");
         assert_eq!(archived_recipes.len(), 1);
         assert_eq!(archived_recipes[0].recipe.id, recipe.id);
         assert_eq!(archived_recipes[0].reference_count, 1);
         assert!(store.delete_archived_recipe(recipe.id).is_err());
         let event_after_archive = event_store.list().expect("load existing Event");
         assert_eq!(event_after_archive[0].id, event.id);
-        assert_eq!(event_after_archive[0].meal_services[0].courses[0].entries[0].recipe_title, "Bread");
+        assert_eq!(
+            event_after_archive[0].meal_services[0].courses[0].entries[0].recipe_title,
+            "Bread"
+        );
 
         store.restore_recipe(recipe.id).expect("restore Recipe");
         assert_eq!(store.list(None).expect("list restored Recipes").len(), 1);
-        assert!(store.list_archived_recipes(None).expect("list archived Recipes").is_empty());
+        assert!(store
+            .list_archived_recipes(None)
+            .expect("list archived Recipes")
+            .is_empty());
 
-        store.archive_ingredient(flour.id).expect("archive Ingredient");
-        assert!(store.list_ingredients().expect("list active Ingredients").is_empty());
-        let archived_ingredients = store.list_archived_ingredients().expect("list archived Ingredients");
+        store
+            .archive_ingredient(flour.id)
+            .expect("archive Ingredient");
+        assert!(store
+            .list_ingredients()
+            .expect("list active Ingredients")
+            .is_empty());
+        let archived_ingredients = store
+            .list_archived_ingredients()
+            .expect("list archived Ingredients");
         assert_eq!(archived_ingredients.len(), 1);
         assert_eq!(archived_ingredients[0].ingredient.id, flour.id);
         assert_eq!(archived_ingredients[0].reference_count, 1);
         assert!(store.delete_archived_ingredient(flour.id).is_err());
-        let recipe_after_archive = store.list(None).expect("load Recipe with archived Ingredient");
-        assert_eq!(recipe_after_archive[0].ingredient_lines[0].ingredient.name, "Flour");
+        let recipe_after_archive = store
+            .list(None)
+            .expect("load Recipe with archived Ingredient");
         assert_eq!(
-            event_store.list().expect("load Event with archived Ingredient")[0]
-                .meal_services[0].courses[0].entries[0].ingredient_lines[0].ingredient.name,
+            recipe_after_archive[0].ingredient_lines[0].ingredient.name,
+            "Flour"
+        );
+        assert_eq!(
+            event_store
+                .list()
+                .expect("load Event with archived Ingredient")[0]
+                .meal_services[0]
+                .courses[0]
+                .entries[0]
+                .ingredient_lines[0]
+                .ingredient
+                .name,
             "Flour",
         );
 
-        store.restore_ingredient(flour.id).expect("restore Ingredient");
-        assert_eq!(store.list_ingredients().expect("list restored Ingredients"), [flour]);
+        store
+            .restore_ingredient(flour.id)
+            .expect("restore Ingredient");
+        assert_eq!(
+            store.list_ingredients().expect("list restored Ingredients"),
+            [flour]
+        );
 
-        let unused = store.create_ingredient("Unused").expect("create unused Ingredient");
-        store.archive_ingredient(unused.id).expect("archive unused Ingredient");
-        store.delete_archived_ingredient(unused.id).expect("delete archived unused Ingredient");
-        assert!(store.list_archived_ingredients().expect("list archived Ingredients").is_empty());
+        let unused = store
+            .create_ingredient("Unused")
+            .expect("create unused Ingredient");
+        store
+            .archive_ingredient(unused.id)
+            .expect("archive unused Ingredient");
+        store
+            .delete_archived_ingredient(unused.id)
+            .expect("delete archived unused Ingredient");
+        assert!(store
+            .list_archived_ingredients()
+            .expect("list archived Ingredients")
+            .is_empty());
 
         let unused_recipe = store
             .save(RecipeInput {
@@ -3335,14 +3893,20 @@ mod tests {
                 ingredient_lines: vec![],
             })
             .expect("save unused Recipe");
-        store.archive_recipe(unused_recipe.id).expect("archive unused Recipe");
-        store.delete_archived_recipe(unused_recipe.id).expect("delete archived unused Recipe");
+        store
+            .archive_recipe(unused_recipe.id)
+            .expect("archive unused Recipe");
+        store
+            .delete_archived_recipe(unused_recipe.id)
+            .expect("delete archived unused Recipe");
         let connection = store.connection().expect("reopen catalog database");
-        let remaining_steps: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM recipe_steps WHERE recipe_id = ?1",
-            [unused_recipe.id],
-            |row| row.get(0),
-        ).expect("check deleted Recipe details");
+        let remaining_steps: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM recipe_steps WHERE recipe_id = ?1",
+                [unused_recipe.id],
+                |row| row.get(0),
+            )
+            .expect("check deleted Recipe details");
         assert_eq!(remaining_steps, 0);
     }
 
@@ -3351,8 +3915,9 @@ mod tests {
         let temporary_directory = tempfile::tempdir().expect("create temporary directory");
         let database_path = temporary_directory.path().join("settings.sqlite");
         let connection = Connection::open(&database_path).expect("open legacy database");
-        connection.execute_batch(
-            "CREATE TABLE recipes (
+        connection
+            .execute_batch(
+                "CREATE TABLE recipes (
                  id INTEGER PRIMARY KEY,
                  title TEXT NOT NULL,
                  description TEXT,
@@ -3363,7 +3928,8 @@ mod tests {
              CREATE TABLE ingredients (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
              INSERT INTO recipes (id, title) VALUES (1, 'Legacy bread');
              INSERT INTO ingredients (id, name) VALUES (1, 'Legacy flour');",
-        ).expect("create legacy catalog schema");
+            )
+            .expect("create legacy catalog schema");
         drop(connection);
 
         let store = RecipeStore::new(&database_path);
@@ -3372,10 +3938,22 @@ mod tests {
             .initialize()
             .expect("initialize event tables");
 
-        assert_eq!(store.list(None).expect("list migrated Recipes")[0].title, "Legacy bread");
-        assert_eq!(store.list_ingredients().expect("list migrated Ingredients")[0].name, "Legacy flour");
-        assert!(store.list_archived_recipes(None).expect("list archived Recipes").is_empty());
-        assert!(store.list_archived_ingredients().expect("list archived Ingredients").is_empty());
+        assert_eq!(
+            store.list(None).expect("list migrated Recipes")[0].title,
+            "Legacy bread"
+        );
+        assert_eq!(
+            store.list_ingredients().expect("list migrated Ingredients")[0].name,
+            "Legacy flour"
+        );
+        assert!(store
+            .list_archived_recipes(None)
+            .expect("list archived Recipes")
+            .is_empty());
+        assert!(store
+            .list_archived_ingredients()
+            .expect("list archived Ingredients")
+            .is_empty());
     }
 
     #[test]

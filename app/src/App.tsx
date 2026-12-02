@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { save } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import './App.css'
 
 type Language = 'en' | 'fr'
@@ -294,6 +294,12 @@ const copy = {
     deleteArchivedConfirmation: 'Permanently delete this archived item? This cannot be undone.',
     archivedLoadError: 'Archived items could not be loaded.',
     archivedActionError: 'The archived item could not be updated.',
+    backupLibrary: 'Back up library',
+    restoreLibrary: 'Restore library',
+    restoreConfirmation: 'Replace the current library with this backup? This cannot be undone.',
+    backupError: 'The library backup could not be saved.',
+    restoreError: 'The library backup could not be restored.',
+    restoreSuccess: 'Library restored.',
   },
   fr: {
     recipes: 'Recettes',
@@ -418,6 +424,12 @@ const copy = {
     deleteArchivedConfirmation: 'Supprimer définitivement cet élément archivé ? Cette action est irréversible.',
     archivedLoadError: 'Les éléments archivés n’ont pas pu être chargés.',
     archivedActionError: 'L’élément archivé n’a pas pu être modifié.',
+    backupLibrary: 'Sauvegarder la bibliothèque',
+    restoreLibrary: 'Restaurer la bibliothèque',
+    restoreConfirmation: 'Remplacer la bibliothèque actuelle par cette sauvegarde ? Cette action est irréversible.',
+    backupError: 'La sauvegarde de la bibliothèque n’a pas pu être enregistrée.',
+    restoreError: 'La sauvegarde de la bibliothèque n’a pas pu être restaurée.',
+    restoreSuccess: 'Bibliothèque restaurée.',
   },
 } satisfies Record<Language, Record<string, string>>
 
@@ -450,6 +462,8 @@ function App() {
   const [activeScreen, setActiveScreen] = useState<Screen>('recipes')
   const [systemDark, setSystemDark] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [libraryStatus, setLibraryStatus] = useState<string | null>(null)
+  const [libraryReloadCounter, setLibraryReloadCounter] = useState(0)
 
   useEffect(() => {
     let active = true
@@ -464,7 +478,7 @@ function App() {
     return () => {
       active = false
     }
-  }, [])
+  }, [libraryReloadCounter])
 
   useEffect(() => {
     let active = true
@@ -479,7 +493,7 @@ function App() {
     return () => {
       active = false
     }
-  }, [recipeSearch])
+  }, [recipeSearch, libraryReloadCounter])
 
   useEffect(() => {
     let active = true
@@ -494,7 +508,7 @@ function App() {
     return () => {
       active = false
     }
-  }, [])
+  }, [libraryReloadCounter])
 
   useEffect(() => {
     if (activeScreen !== 'events') return
@@ -509,7 +523,7 @@ function App() {
     return () => {
       active = false
     }
-  }, [activeScreen])
+  }, [activeScreen, libraryReloadCounter])
 
   useEffect(() => {
     if (activeScreen !== 'archived') return
@@ -531,7 +545,7 @@ function App() {
     return () => {
       active = false
     }
-  }, [activeScreen])
+  }, [activeScreen, libraryReloadCounter])
 
   useEffect(() => {
     const preference = window.matchMedia('(prefers-color-scheme: dark)')
@@ -1737,6 +1751,50 @@ function App() {
                   <option value="dark">{text.darkTheme}</option>
                 </select>
               </label>
+            </div>
+            <div className="settings-panel library-actions">
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={async () => {
+                  const outputPath = await save({
+                    defaultPath: 'Recettes-library.recettes',
+                    filters: [{ name: 'Recettes library', extensions: ['recettes'] }],
+                  })
+                  if (!outputPath) return
+                  try {
+                    await invoke('save_library_backup', { outputPath })
+                    setLibraryStatus(null)
+                  } catch {
+                    setLibraryStatus(text.backupError)
+                  }
+                }}
+              >
+                {text.backupLibrary}
+              </button>
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={async () => {
+                  const inputPath = await open({
+                    multiple: false,
+                    directory: false,
+                    filters: [{ name: 'Recettes library', extensions: ['recettes'] }],
+                  })
+                  if (!inputPath || !window.confirm(text.restoreConfirmation)) return
+                  try {
+                    await invoke('restore_library_backup', { inputPath })
+                    setLibraryStatus(text.restoreSuccess)
+                    setRecipeSearch('')
+                    setLibraryReloadCounter((counter) => counter + 1)
+                  } catch {
+                    setLibraryStatus(text.restoreError)
+                  }
+                }}
+              >
+                {text.restoreLibrary}
+              </button>
+              {libraryStatus && <p role="status">{libraryStatus}</p>}
             </div>
           </section>
         )}
