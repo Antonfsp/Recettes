@@ -212,6 +212,8 @@ const copy = {
     tags: 'Tags (comma-separated)',
     saveRecipe: 'Save recipe',
     exportPdf: 'Export PDF',
+    exportPdfError: 'The PDF could not be exported.',
+    exportPdfSuccess: 'PDF exported to',
     cancel: 'Cancel',
     incomplete: 'Incomplete',
     complete: 'Complete',
@@ -342,6 +344,8 @@ const copy = {
     tags: 'Mots-clés (séparés par des virgules)',
     saveRecipe: 'Enregistrer la recette',
     exportPdf: 'Exporter en PDF',
+    exportPdfError: 'Le PDF n’a pas pu être exporté.',
+    exportPdfSuccess: 'PDF exporté vers',
     cancel: 'Annuler',
     incomplete: 'Incomplète',
     complete: 'Complète',
@@ -437,6 +441,12 @@ function getSystemLanguage(): Language {
   return navigator.language.toLowerCase().startsWith('fr') ? 'fr' : 'en'
 }
 
+function exportErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim()) return `${fallback} ${error.message}`
+  const message = String(error).trim()
+  return message ? `${fallback} ${message}` : fallback
+}
+
 function isIngredientUnitKind(value: string | undefined): value is IngredientUnitKind {
   return value === 'mass' || value === 'volume' || value === 'builtInCount' || value === 'customCount'
 }
@@ -463,6 +473,7 @@ function App() {
   const [systemDark, setSystemDark] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [libraryStatus, setLibraryStatus] = useState<string | null>(null)
+  const [exportStatus, setExportStatus] = useState<string | null>(null)
   const [libraryReloadCounter, setLibraryReloadCounter] = useState(0)
 
   useEffect(() => {
@@ -965,6 +976,14 @@ function App() {
       </header>
 
       <main className="main-content">
+        {exportStatus && (
+          <p
+            className="recipe-error"
+            role={exportStatus.startsWith(text.exportPdfError) ? 'alert' : 'status'}
+          >
+            {exportStatus}
+          </p>
+        )}
         {activeScreen === 'recipes' && (
           <section id="recipes" aria-labelledby="page-title">
             <div className="page-heading">
@@ -1006,16 +1025,22 @@ function App() {
                 onEdit={openRecipeForm}
                 onArchive={archiveRecipe}
                 onExport={async (recipe) => {
-                  const outputPath = await save({
-                    defaultPath: `${recipe.title}.pdf`,
-                    filters: [{ name: 'PDF', extensions: ['pdf'] }],
-                  })
-                  if (outputPath) {
-                    await invoke('export_recipe_pdf', {
-                      recipeId: recipe.id,
-                      language,
-                      outputPath,
+                  setExportStatus(null)
+                  try {
+                    const outputPath = await save({
+                      defaultPath: `${recipe.title}.pdf`,
+                      filters: [{ name: 'PDF', extensions: ['pdf'] }],
                     })
+                    if (outputPath) {
+                      await invoke('export_recipe_pdf', {
+                        recipeId: recipe.id,
+                        language,
+                        outputPath,
+                      })
+                      setExportStatus(`${text.exportPdfSuccess}: ${outputPath}`)
+                    }
+                  } catch (exportError) {
+                    setExportStatus(exportErrorMessage(exportError, text.exportPdfError))
                   }
                 }}
               />
@@ -1345,11 +1370,17 @@ function App() {
                                               filters: [{ name: 'PDF', extensions: ['pdf'] }],
                                             })
                                             if (outputPath) {
-                                              await invoke('export_event_recipe_pdf', {
-                                                entryId: entry.id,
-                                                language,
-                                                outputPath,
-                                              })
+                                              setExportStatus(null)
+                                              try {
+                                                await invoke('export_event_recipe_pdf', {
+                                                  entryId: entry.id,
+                                                  language,
+                                                  outputPath,
+                                                })
+                                                setExportStatus(`${text.exportPdfSuccess}: ${outputPath}`)
+                                              } catch (exportError) {
+                                                setExportStatus(exportErrorMessage(exportError, text.exportPdfError))
+                                              }
                                             }
                                           }}
                                         >
@@ -1420,11 +1451,17 @@ function App() {
                               filters: [{ name: 'PDF', extensions: ['pdf'] }],
                             })
                             if (outputPath) {
-                              await invoke('export_event_pdf', {
-                                eventId: event.id,
-                                language,
-                                outputPath,
-                              })
+                              setExportStatus(null)
+                              try {
+                                await invoke('export_event_pdf', {
+                                  eventId: event.id,
+                                  language,
+                                  outputPath,
+                                })
+                                setExportStatus(`${text.exportPdfSuccess}: ${outputPath}`)
+                              } catch (exportError) {
+                                setExportStatus(exportErrorMessage(exportError, text.exportPdfError))
+                              }
                             }
                           }}
                         >

@@ -761,6 +761,28 @@ describe('first-run experience', () => {
       })
     })
 
+    it('shows an error when Recipe PDF export fails', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`
+        INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Complete bread', 4);
+        INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+        INSERT INTO recipe_ingredient_lines
+          (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+          VALUES (1, 0, 1, '500', 'mass', 'g');
+      `)
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+      vi.mocked(invoke).mockImplementationOnce(async (command: string) => {
+        if (command !== 'export_recipe_pdf') return undefined
+        throw new Error('Permission denied')
+      })
+      await user.click(within(screen.getByRole('heading', { name: 'Complete bread' }).closest('article')!)
+        .getByRole('button', { name: 'Export PDF' }))
+
+      expect(await screen.findByRole('alert')).toHaveTextContent('The PDF could not be exported.')
+    })
+
     it('saves a title-only Recipe as incomplete and keeps it after reopening the app', async () => {
       const user = userEvent.setup()
       const renderApp = () => render(<App />)
