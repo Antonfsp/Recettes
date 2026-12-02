@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from 'react'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import './App.css'
@@ -208,6 +208,9 @@ const copy = {
     saveRecipe: 'Save recipe',
     exportPdf: 'Export PDF',
     exportPdfError: 'The PDF could not be exported.',
+    openRecipeDetails: 'Open recipe details',
+    closeRecipeDetails: 'Close recipe details',
+    preparationHeading: 'Preparation',
     exportPdfSuccess: 'PDF exported to',
     cancel: 'Cancel',
     incomplete: 'Incomplete',
@@ -339,6 +342,9 @@ const copy = {
     cookingTime: 'Cuisson (minutes)',
     preparationSteps: 'Étapes de préparation (une par ligne)',
     tags: 'Mots-clés (séparés par des virgules)',
+    openRecipeDetails: 'Ouvrir les détails de la recette',
+    closeRecipeDetails: 'Fermer les détails de la recette',
+    preparationHeading: 'Préparation',
     saveRecipe: 'Enregistrer la recette',
     exportPdf: 'Exporter en PDF',
     exportPdfError: 'Le PDF n’a pas pu être exporté.',
@@ -1849,6 +1855,14 @@ const countUnitLabels: Record<Language, Record<string, string>> = {
 
 function ingredientUnitLabel(unit: IngredientUnit, language: Language): string {
   if (unit.kind === 'builtInCount') return countUnitLabels[language][unit.value] ?? unit.value
+function formatServings(count: number, language: Language): string {
+  return `${count} ${servingUnit(language, count)}`
+}
+
+function servingUnit(language: Language, count: number | null): string {
+  if (language === 'fr') return count === 1 ? 'couvert' : 'couverts'
+  return count === 1 ? 'serving' : 'servings'
+}
   return unit.value
 }
 
@@ -1893,6 +1907,33 @@ function RecipeList({
     <div className="recipe-library">
       <div className="recipe-library-toolbar">
         <label className="recipe-search">
+  const [selectedRecipe, setSelectedRecipe] = useState<Recipe | null>(null)
+  const dialogRef = useRef<HTMLDialogElement>(null)
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!selectedRecipe || !dialog) return
+
+    if (typeof dialog.showModal === 'function') {
+      dialog.showModal()
+    } else {
+      dialog.setAttribute('open', '')
+    }
+
+    return () => {
+      if (!dialog.open) return
+      if (typeof dialog.close === 'function') {
+        dialog.close()
+      } else {
+        dialog.removeAttribute('open')
+      }
+    }
+  }, [selectedRecipe])
+
+  function closeDetails() {
+    setSelectedRecipe(null)
+  }
+
           <span>{text.searchRecipes}</span>
           <input
             type="search"
@@ -1910,58 +1951,12 @@ function RecipeList({
       ) : (
         <div className="recipe-cards">
           {recipes.map((recipe) => (
-            <article className="recipe-card" key={recipe.id}>
-              <div className="recipe-card-heading">
-                <div>
-                  <h2>{recipe.title}</h2>
-                  <p className={recipe.isComplete ? 'recipe-status' : 'recipe-status incomplete'}>
-                    {recipe.isComplete ? text.complete : text.incomplete}
-                  </p>
-                </div>
-                <button type="button" className="button button-secondary" onClick={() => onEdit(recipe)}>
-                  {text.editRecipe}
-                </button>
-                <button
-                  type="button"
-                  className="button button-secondary"
-                  aria-label={`${text.archive} ${recipe.title}`}
-                  onClick={() => onArchive(recipe.id)}
-                >
-                  {text.archive}
-                </button>
-                {recipe.isComplete && (
-                  <button type="button" className="button button-secondary" onClick={() => onExport(recipe)}>
-                    {text.exportPdf}
-                  </button>
-                )}
-              </div>
+            <article
+              className="recipe-card recipe-card-trigger-container"
+              key={recipe.id}
+            >
+              <h2>{recipe.title}</h2>
               {recipe.description && <p className="recipe-description">{recipe.description}</p>}
-              {(recipe.yield !== null || recipe.prepTimeMinutes !== null || recipe.cookTimeMinutes !== null) && (
-                <p className="recipe-facts">
-                  {recipe.yield !== null && <span>{recipe.yield} {text.servings}</span>}
-                  {recipe.prepTimeMinutes !== null && (
-                    <span>{text.prepTimeLabel}: {recipe.prepTimeMinutes} {text.minutesShort}</span>
-                  )}
-                  {recipe.cookTimeMinutes !== null && (
-                    <span>{text.cookTimeLabel}: {recipe.cookTimeMinutes} {text.minutesShort}</span>
-                  )}
-                </p>
-              )}
-              {recipe.steps.length > 0 && (
-                <ol className="recipe-steps" aria-label={text.preparationSteps}>
-                  {recipe.steps.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}
-                </ol>
-              )}
-              {recipe.ingredientLines.length > 0 && (
-                <ol className="recipe-ingredient-lines" aria-label={text.ingredientLines}>
-                  {recipe.ingredientLines.map((line) => (
-                    <li key={`${line.position}-${line.ingredient.id}`}>
-                      <span>{line.ingredient.name}</span>
-                      <span>{formatIngredientAmount(line, language)}</span>
-                    </li>
-                  ))}
-                </ol>
-              )}
               {recipe.tags.length > 0 && (
                 <ul className="recipe-tags" aria-label={text.tags}>
                   {recipe.tags.map((tag, index) => <li key={`${tag}-${index}`}>{tag}</li>)}
@@ -1971,10 +1966,141 @@ function RecipeList({
           ))}
         </div>
       )}
+              <button
+                type="button"
+                className="recipe-card-trigger"
+                aria-label={`${text.openRecipeDetails}: ${recipe.title}`}
+                aria-haspopup="dialog"
+                onClick={() => setSelectedRecipe(recipe)}
+              />
     </div>
   )
 }
 
+      {selectedRecipe && (
+        <dialog
+          ref={dialogRef}
+          className="recipe-dialog"
+          aria-modal="true"
+          aria-labelledby={`recipe-details-title-${selectedRecipe.id}`}
+          onCancel={(event) => {
+            event.preventDefault()
+            closeDetails()
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') closeDetails()
+          }}
+          onClick={(event) => {
+            if (event.target !== event.currentTarget) return
+            const bounds = event.currentTarget.getBoundingClientRect()
+            const outsideDialog =
+              event.clientX < bounds.left
+              || event.clientX > bounds.right
+              || event.clientY < bounds.top
+              || event.clientY > bounds.bottom
+            if (outsideDialog) closeDetails()
+          }}
+        >
+          <div className="recipe-dialog-header">
+            <div>
+              <h2 id={`recipe-details-title-${selectedRecipe.id}`}>{selectedRecipe.title}</h2>
+              <p className={selectedRecipe.isComplete ? 'recipe-status' : 'recipe-status incomplete'}>
+                {selectedRecipe.isComplete ? text.complete : text.incomplete}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="recipe-dialog-close"
+              aria-label={text.closeRecipeDetails}
+              onClick={closeDetails}
+            >
+              ×
+            </button>
+          </div>
+          <div className="recipe-dialog-scroll">
+            {selectedRecipe.description && (
+              <p className="recipe-description">{selectedRecipe.description}</p>
+            )}
+            {(selectedRecipe.yield !== null
+              || selectedRecipe.prepTimeMinutes !== null
+              || selectedRecipe.cookTimeMinutes !== null) && (
+              <p className="recipe-facts">
+                {selectedRecipe.yield !== null && (
+                  <span>{formatServings(selectedRecipe.yield, language)}</span>
+                )}
+                {selectedRecipe.prepTimeMinutes !== null && (
+                  <span>{text.prepTimeLabel}: {selectedRecipe.prepTimeMinutes} {text.minutesShort}</span>
+                )}
+                {selectedRecipe.cookTimeMinutes !== null && (
+                  <span>{text.cookTimeLabel}: {selectedRecipe.cookTimeMinutes} {text.minutesShort}</span>
+                )}
+              </p>
+            )}
+            {selectedRecipe.tags.length > 0 && (
+              <ul className="recipe-tags" aria-label={text.tags}>
+                {selectedRecipe.tags.map((tag, index) => <li key={`${tag}-${index}`}>{tag}</li>)}
+              </ul>
+            )}
+            <section className="recipe-ingredient-section" aria-labelledby={`recipe-ingredients-${selectedRecipe.id}`}>
+              <h3 id={`recipe-ingredients-${selectedRecipe.id}`}>{text.ingredients}</h3>
+              {selectedRecipe.ingredientLines.length > 0 ? (
+                <ul className="recipe-ingredient-lines" aria-label={text.ingredientLines}>
+                  {selectedRecipe.ingredientLines.map((line) => (
+                    <li key={`${line.position}-${line.ingredient.id}`}>
+                      <span>{line.ingredient.name}</span>
+                      <span>{formatIngredientAmount(line, language)}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="recipe-detail-empty">—</p>
+              )}
+            </section>
+            {selectedRecipe.steps.length > 0 && (
+              <section className="recipe-detail-section" aria-labelledby={`recipe-preparation-${selectedRecipe.id}`}>
+                <h3 id={`recipe-preparation-${selectedRecipe.id}`}>{text.preparationHeading}</h3>
+                <ol className="recipe-steps" aria-label={text.preparationSteps}>
+                  {selectedRecipe.steps.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}
+                </ol>
+              </section>
+            )}
+          </div>
+          <footer className="recipe-dialog-footer">
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={() => {
+                closeDetails()
+                onEdit(selectedRecipe)
+              }}
+            >
+              {text.editRecipe}
+            </button>
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={() => {
+                closeDetails()
+                onArchive(selectedRecipe.id)
+              }}
+            >
+              {text.archive}
+            </button>
+            {selectedRecipe.isComplete && (
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => {
+                  closeDetails()
+                  onExport(selectedRecipe)
+                }}
+              >
+                {text.exportPdf}
+              </button>
+            )}
+          </footer>
+        </dialog>
+      )}
 function EventCourseEntries({
   entries,
   recipes,

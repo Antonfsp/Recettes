@@ -731,7 +731,103 @@ describe('first-run experience', () => {
   })
 
   describe('recipe library', () => {
-    it('offers PDF export only for a complete Recipe and invokes it with the selected language', async () => {
+    it('shows a compact Recipe card and opens its full details', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`
+        INSERT INTO recipes
+          (id, title, description, recipe_yield, prep_time_minutes, cook_time_minutes)
+          VALUES (1, 'Crusty bread', 'A long recipe description for the detail view.', 4, 15, 35);
+        INSERT INTO ingredients (id, name) VALUES (1, 'Flour'), (2, 'Salt');
+        INSERT INTO recipe_ingredient_lines
+          (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value) VALUES
+          (1, 0, 1, '500', 'mass', 'g'),
+          (1, 1, 2, NULL, NULL, NULL);
+        UPDATE recipe_ingredient_lines SET qualitative_amount = 'to taste' WHERE position = 1;
+        INSERT INTO recipe_steps (recipe_id, position, text) VALUES
+          (1, 0, 'Mix the dough'),
+          (1, 1, 'Bake until golden');
+        INSERT INTO recipe_tags (recipe_id, position, text) VALUES (1, 0, 'baking');
+      `)
+
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+
+      const card = screen.getByRole('heading', { name: 'Crusty bread' }).closest('article')!
+      expect(card).toHaveTextContent('A long recipe description for the detail view.')
+      expect(card).toHaveTextContent('baking')
+      expect(card).not.toHaveTextContent('Complete')
+      expect(card).not.toHaveTextContent('4 servings')
+      expect(card).not.toHaveTextContent('Flour')
+      expect(card).not.toHaveTextContent('Mix the dough')
+      expect(within(card).queryByRole('button', { name: 'Edit recipe' })).not.toBeInTheDocument()
+      expect(within(card).queryByRole('button', { name: 'Archive' })).not.toBeInTheDocument()
+      expect(within(card).queryByRole('button', { name: 'Export PDF' })).not.toBeInTheDocument()
+
+      const user = userEvent.setup()
+      await user.click(within(card).getByRole('button', { name: 'Open recipe details: Crusty bread' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Crusty bread' })
+      expect(dialog).toHaveTextContent('A long recipe description for the detail view.')
+      expect(dialog).toHaveTextContent('4 servings')
+      expect(dialog).toHaveTextContent('Prep: 15 min')
+      expect(dialog).toHaveTextContent('Cook: 35 min')
+      expect(within(dialog).getByText('baking')).toBeVisible()
+      expect(within(dialog).getByRole('button', { name: 'Edit recipe' })).toBeVisible()
+      expect(within(dialog).getByRole('button', { name: 'Archive' })).toBeVisible()
+      expect(within(dialog).getByRole('button', { name: 'Export PDF' })).toBeVisible()
+
+      const ingredientsSection = within(dialog).getByRole('region', { name: 'Ingredients' })
+      expect(within(ingredientsSection).getAllByRole('listitem').map((item) => item.textContent))
+        .toEqual(['Flour500 g', 'Saltto taste'])
+      const preparationSection = within(dialog).getByRole('region', { name: 'Preparation' })
+      expect(within(preparationSection).getAllByRole('listitem')).toHaveLength(2)
+    })
+
+    it('closes Recipe details by button, Escape, or backdrop without losing the list search', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`
+        INSERT INTO recipes (id, title) VALUES (1, 'Baguette'), (2, 'Soup');
+      `)
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+
+      const search = screen.getByRole('searchbox', { name: 'Search recipes' })
+      await user.type(search, 'Baguette')
+      const openDetails = () => screen.getByRole('button', { name: 'Open recipe details: Baguette' })
+      expect(screen.queryByRole('heading', { name: 'Soup' })).not.toBeInTheDocument()
+
+      await user.click(openDetails())
+      let dialog = await screen.findByRole('dialog', { name: 'Baguette' })
+      fireEvent.keyDown(dialog, { key: 'Escape' })
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+      expect(search).toHaveValue('Baguette')
+      expect(openDetails()).toBeVisible()
+
+      await user.click(openDetails())
+      dialog = await screen.findByRole('dialog', { name: 'Baguette' })
+      await user.click(within(dialog).getByRole('button', { name: 'Close recipe details' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+      await user.click(openDetails())
+      dialog = await screen.findByRole('dialog', { name: 'Baguette' })
+      vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue({
+        left: 100,
+        top: 100,
+        right: 500,
+        bottom: 500,
+        width: 400,
+        height: 400,
+        x: 100,
+        y: 100,
+        toJSON: () => ({}),
+      })
+      fireEvent.click(dialog, { clientX: 99, clientY: 99 })
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+      expect(search).toHaveValue('Baguette')
+      expect(screen.queryByRole('heading', { name: 'Soup' })).not.toBeInTheDocument()
+    })
+
+    it('offers PDF export only in a complete Recipe dialog', async () => {
       Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
       database.exec(`
         INSERT INTO recipes (id, title, recipe_yield) VALUES
@@ -749,16 +845,29 @@ describe('first-run experience', () => {
 
       const completeCard = screen.getByRole('heading', { name: 'Complete bread' }).closest('article')!
       const incompleteCard = screen.getByRole('heading', { name: 'Incomplete soup' }).closest('article')!
-      expect(within(completeCard).getByRole('button', { name: 'Export PDF' })).toBeVisible()
-      expect(within(incompleteCard).queryByRole('button', { name: 'Export PDF' })).not.toBeInTheDocument()
+      expect(within(completeCard).queryByRole('button', { name: 'Edit recipe' }))
+        .not.toBeInTheDocument()
+      expect(within(completeCard).queryByRole('button', { name: 'Archive' }))
+        .not.toBeInTheDocument()
+      expect(within(completeCard).queryByRole('button', { name: 'Export PDF' }))
+        .not.toBeInTheDocument()
 
-      await user.click(within(completeCard).getByRole('button', { name: 'Export PDF' }))
+      await user.click(within(completeCard).getByRole('button', { name: 'Open recipe details: Complete bread' }))
+      const completeDialog = await screen.findByRole('dialog', { name: 'Complete bread' })
+      expect(within(completeDialog).getByRole('button', { name: 'Export PDF' })).toBeVisible()
+      await user.click(within(completeDialog).getByRole('button', { name: 'Export PDF' }))
 
       expect(invoke).toHaveBeenCalledWith('export_recipe_pdf', {
         recipeId: 1,
         language: 'en',
         outputPath: '/tmp/recipe.pdf',
       })
+      expect(screen.queryByText(/PDF exported to/)).not.toBeInTheDocument()
+
+      await user.click(within(incompleteCard).getByRole('button', { name: 'Open recipe details: Incomplete soup' }))
+      const incompleteDialog = await screen.findByRole('dialog', { name: 'Incomplete soup' })
+      expect(within(incompleteDialog).queryByRole('button', { name: 'Export PDF' }))
+        .not.toBeInTheDocument()
     })
 
     it('shows an error when Recipe PDF export fails', async () => {
@@ -777,8 +886,9 @@ describe('first-run experience', () => {
         if (command !== 'export_recipe_pdf') return undefined
         throw new Error('Permission denied')
       })
-      await user.click(within(screen.getByRole('heading', { name: 'Complete bread' }).closest('article')!)
-        .getByRole('button', { name: 'Export PDF' }))
+      const card = screen.getByRole('heading', { name: 'Complete bread' }).closest('article')!
+      await user.click(within(card).getByRole('button', { name: 'Open recipe details: Complete bread' }))
+      await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Export PDF' }))
 
       expect(await screen.findByRole('alert')).toHaveTextContent('The PDF could not be exported.')
     })
@@ -793,7 +903,11 @@ describe('first-run experience', () => {
       await user.click(screen.getByRole('button', { name: 'Enregistrer la recette' }))
 
       expect(await screen.findByRole('heading', { name: 'Soupe aux légumes' })).toBeVisible()
-      expect(screen.getByText('Incomplète')).toBeVisible()
+      const savedCard = screen.getByRole('heading', { name: 'Soupe aux légumes' }).closest('article')!
+      await user.click(within(savedCard).getByRole('button', {
+        name: 'Ouvrir les détails de la recette: Soupe aux légumes',
+      }))
+      expect(within(await screen.findByRole('dialog')).getByText('Incomplète')).toBeVisible()
       expect(invoke).toHaveBeenCalledWith(
         'save_recipe',
         expect.objectContaining({
@@ -810,7 +924,11 @@ describe('first-run experience', () => {
       cleanup()
       renderApp()
       expect(await screen.findByRole('heading', { name: 'Soupe aux légumes' })).toBeVisible()
-      expect(screen.getByText('Incomplète')).toBeVisible()
+      const reopenedCard = screen.getByRole('heading', { name: 'Soupe aux légumes' }).closest('article')!
+      await user.click(within(reopenedCard).getByRole('button', {
+        name: 'Ouvrir les détails de la recette: Soupe aux légumes',
+      }))
+      expect(within(await screen.findByRole('dialog')).getByText('Incomplète')).toBeVisible()
     })
 
     it('sorts the library alphabetically and searches titles without case sensitivity', async () => {
@@ -849,7 +967,13 @@ describe('first-run experience', () => {
       expect(screen.getByText('hiver')).toBeVisible()
       expect(screen.getByText('facile')).toBeVisible()
 
-      await user.click(screen.getByRole('button', { name: 'Modifier la recette' }))
+      const soupCard = screen.getByRole('heading', { name: 'Soupe' }).closest('article')!
+      await user.click(within(soupCard).getByRole('button', {
+        name: 'Ouvrir les détails de la recette: Soupe',
+      }))
+      const soupDialog = await screen.findByRole('dialog', { name: 'Soupe' })
+      expect(within(soupDialog).getByText('4 couverts')).toBeVisible()
+      await user.click(within(soupDialog).getByRole('button', { name: 'Modifier la recette' }))
       const titleInput = screen.getByRole('textbox', { name: 'Titre' })
       fireEvent.change(titleInput, { target: { value: 'Soupe aux légumes' } })
       await user.click(screen.getByRole('button', { name: 'Enregistrer la recette' }))
@@ -901,9 +1025,12 @@ describe('first-run experience', () => {
 
       await user.click(screen.getByRole('button', { name: 'Save recipe' }))
       expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
-      expect(screen.getByText('Complete')).toBeVisible()
-      expect(screen.getByText('Salt')).toBeVisible()
-      expect(screen.getByText('Flour')).toBeVisible()
+      const breadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
+      await user.click(within(breadCard).getByRole('button', { name: 'Open recipe details: Bread' }))
+      const breadDialog = await screen.findByRole('dialog', { name: 'Bread' })
+      expect(within(breadDialog).getByText('Complete')).toBeVisible()
+      expect(within(breadDialog).getByText('Salt')).toBeVisible()
+      expect(within(breadDialog).getByText('Flour')).toBeVisible()
       expect(invoke).toHaveBeenLastCalledWith(
         'save_recipe',
         expect.objectContaining({
@@ -934,8 +1061,13 @@ describe('first-run experience', () => {
       expect(screen.getByText('Bread flour')).toBeVisible()
 
       await user.click(screen.getByRole('button', { name: 'Recipes' }))
-      expect(await screen.findByText('Bread flour')).toBeVisible()
-      expect(screen.getByText('Complete')).toBeVisible()
+      const renamedBreadCard = await screen.findByRole('heading', { name: 'Bread' })
+      await user.click(within(renamedBreadCard.closest('article')!).getByRole('button', {
+        name: 'Open recipe details: Bread',
+      }))
+      const renamedBreadDialog = await screen.findByRole('dialog', { name: 'Bread' })
+      expect(within(renamedBreadDialog).getByText('Bread flour')).toBeVisible()
+      expect(within(renamedBreadDialog).getByText('Complete')).toBeVisible()
     })
 
     it('searches title, Ingredient name, and tags with title-first ranking and any-term matching', async () => {
@@ -961,13 +1093,20 @@ describe('first-run experience', () => {
           'Summer pasta',
         ])
       })
-      expect(screen.getByText('1 leaf')).toBeVisible()
+      const soupCard = screen.getByRole('heading', { name: 'Garden soup' }).closest('article')!
+      await user.click(within(soupCard).getByRole('button', { name: 'Open recipe details: Garden soup' }))
+      expect(within(await screen.findByRole('dialog')).getByText('1 leaf')).toBeVisible()
+      await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Close recipe details' }))
 
       await user.click(screen.getByRole('button', { name: 'Settings' }))
       await user.selectOptions(screen.getByRole('combobox', { name: 'Language' }), 'fr')
       await waitFor(() => expect(document.documentElement).toHaveAttribute('lang', 'fr'))
       await user.click(screen.getByRole('button', { name: 'Recettes' }))
-      expect(await screen.findByText('1 feuille')).toBeVisible()
+      const gardenSoupCard = screen.getByRole('heading', { name: 'Garden soup' }).closest('article')!
+      await user.click(within(gardenSoupCard).getByRole('button', {
+        name: 'Ouvrir les détails de la recette: Garden soup',
+      }))
+      expect(within(await screen.findByRole('dialog')).getByText('1 feuille')).toBeVisible()
     })
   })
 
@@ -1077,7 +1216,9 @@ describe('first-run experience', () => {
     const user = userEvent.setup()
     render(<App />)
     await screen.findByRole('heading', { name: 'Recipes' })
-    await user.click(screen.getByRole('button', { name: 'Archive Bread' }))
+    const breadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
+    await user.click(within(breadCard).getByRole('button', { name: 'Open recipe details: Bread' }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Archive' }))
     expect(screen.queryByRole('heading', { name: 'Bread' })).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Events' }))
@@ -1104,7 +1245,9 @@ describe('first-run experience', () => {
 
     await user.click(screen.getByRole('button', { name: 'Recipes' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
-    await user.click(screen.getByRole('button', { name: 'Edit recipe' }))
+    const restoredBreadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
+    await user.click(within(restoredBreadCard).getByRole('button', { name: 'Open recipe details: Bread' }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Edit recipe' }))
     const ingredientSelect = screen.getByRole('combobox', { name: 'Choose an ingredient' })
     expect(within(ingredientSelect).queryByRole('option', { name: 'Flour' })).not.toBeInTheDocument()
     expect(screen.getByText('Flour')).toBeVisible()
@@ -1132,7 +1275,9 @@ describe('first-run experience', () => {
     const user = userEvent.setup()
     render(<App />)
     await screen.findByRole('heading', { name: 'Recipes' })
-    await user.click(screen.getByRole('button', { name: 'Archive Old soup' }))
+    const oldSoupCard = screen.getByRole('heading', { name: 'Old soup' }).closest('article')!
+    await user.click(within(oldSoupCard).getByRole('button', { name: 'Open recipe details: Old soup' }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Archive' }))
     await user.click(screen.getByRole('button', { name: 'Ingredients' }))
     await user.click(screen.getByRole('button', { name: 'Archive Old spice' }))
     await user.click(screen.getByRole('button', { name: 'Archived' }))
@@ -1395,7 +1540,9 @@ describe('first-run experience', () => {
 
     await user.click(screen.getByRole('button', { name: 'Recipes' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
-    await user.click(screen.getByRole('button', { name: 'Edit recipe' }))
+    breadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
+    await user.click(within(breadCard).getByRole('button', { name: 'Open recipe details: Bread' }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Edit recipe' }))
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), {
       target: { value: '4' },
     })
@@ -1408,7 +1555,9 @@ describe('first-run experience', () => {
 
     await user.click(screen.getByRole('button', { name: 'Recipes' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
-    await user.click(screen.getByRole('button', { name: 'Edit recipe' }))
+    let breadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
+    await user.click(within(breadCard).getByRole('button', { name: 'Open recipe details: Bread' }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Edit recipe' }))
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), {
       target: { value: '' },
     })
@@ -1419,7 +1568,11 @@ describe('first-run experience', () => {
     )
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
-    expect(screen.getByText('4 servings')).toBeVisible()
+    const restoredBreadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!
+    await user.click(within(restoredBreadCard).getByRole('button', { name: 'Open recipe details: Bread' }))
+    const restoredBreadDialog = await screen.findByRole('dialog', { name: 'Bread' })
+    expect(within(restoredBreadDialog).getByText('4 servings')).toBeVisible()
+    await user.click(within(restoredBreadDialog).getByRole('button', { name: 'Close recipe details' }))
 
     await user.click(screen.getByRole('button', { name: 'Ingredients' }))
     await user.click(screen.getByRole('button', { name: 'Rename Flour' }))
