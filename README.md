@@ -17,7 +17,7 @@ package. Windows, macOS, and broader Linux support are planned for later.
 
 ## Install Linux Mint
 
-Download `Recettes_0.1.0_amd64.deb` from the latest GitHub Release. Open the
+Download `Recettes_0.2.0_amd64.deb` from the latest GitHub Release. Open the
 download in Software Install or double-click it, then choose **Install**.
 Updates are manual: download and install a newer release when one is published.
 
@@ -58,5 +58,5 @@ npm --prefix app run build
 ## Current status
 
 The implementation is covered by Rust domain tests and frontend integration
-tests. The first Linux release is available from the public GitHub Releases
+tests. The latest Linux release is available from the public GitHub Releases
 page.
