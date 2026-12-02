@@ -12,14 +12,22 @@ counts and see the combined ingredient requirements for an event.
 - Printable PDFs for recipes, event menus, and shopping lists.
 - English and French interface, with local storage and manual backup/restore.
 
-The first release targets Linux Mint 22.3 on amd64, distributed as a Debian
-package. Windows, macOS, and broader Linux support are planned for later.
+The app is distributed for Linux Mint 22.3 on amd64 as a Debian package and for
+Windows on x64 as an NSIS installer. macOS and broader Linux support are planned
+for later.
 
 ## Install Linux Mint
 
-Download `Recettes_0.3.0_amd64.deb` from the latest GitHub Release. Open the
+Download `Recettes_0.4.0_amd64.deb` from the latest GitHub Release. Open the
 download in Software Install or double-click it, then choose **Install**.
 Updates are manual: download and install a newer release when one is published.
+
+## Install Windows
+
+Download `Recettes_0.4.0_x64-setup.exe` from the latest GitHub Release and run
+it. The installer is not code-signed, so Windows SmartScreen may ask you to
+confirm before it runs. Updates are manual: download and install a newer release
+when one is published.
 
 ## Development
 
@@ -58,5 +66,5 @@ npm --prefix app run build
 ## Current status
 
 The implementation is covered by Rust domain tests and frontend integration
-tests. The latest Linux release is available from the public GitHub Releases
-page.
+tests. The latest Linux and Windows releases are available from the public
+GitHub Releases page.

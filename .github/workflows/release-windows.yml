@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to attach the Windows installer to (e.g. v0.3.0). The selected branch is built."
+        description: "Existing release tag to attach the Windows installer to (e.g. v0.4.0). The selected branch is built."
         required: true
         type: string
 
@@ -57,7 +57,7 @@ jobs:
           releaseId: ${{ steps.release.outputs.id }}
           tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
           releaseName: ${{ github.event_name == 'push' && format('Recettes {0}', github.ref_name) || '' }}
-          releaseBody: ${{ github.event_name == 'push' && 'Windows installer. Download the setup executable below and run it to install. Updates are manual.' || '' }}
+          releaseBody: ${{ github.event_name == 'push' && 'Download the installer for your platform from the assets below. Updates are manual.' || '' }}
           releaseDraft: false
           prerelease: false
           uploadUpdaterJson: false
