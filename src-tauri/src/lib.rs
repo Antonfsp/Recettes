@@ -1814,10 +1814,134 @@ fn export_recipe_pdf_to_connection(
         }
     }
 
+    write_pdf(title_label, text_lines, output_path)
+}
+
+#[tauri::command]
+fn export_event_recipe_pdf(
+    entry_id: i64,
+    language: String,
+    output_path: String,
+    store: State<'_, RecipeStore>,
+) -> Result<(), String> {
+    let connection = store.connection()
+        .map_err(|error| error.to_string())?;
+
+    export_event_recipe_pdf_to_connection(&connection, entry_id, &language, &output_path)
+}
+
+fn export_event_recipe_pdf_to_connection(
+    connection: &Connection,
+    entry_id: i64,
+    language: &str,
+    output_path: &str,
+) -> Result<(), String> {
+    let (
+        event_name,
+        service_name,
+        course_name,
+        recipe_id,
+        title,
+        description,
+        recipe_yield,
+        guest_count,
+    ): (String, String, String, i64, String, Option<String>, Option<i64>, i64) =
+        connection.query_row(
+            "SELECT events.name, meal_services.name, courses.name, recipes.id, recipes.title,
+                    recipes.description, recipes.recipe_yield,
+                    COALESCE(event_recipe_entries.guest_count, courses.guest_count,
+                             meal_services.guest_count, events.guest_count)
+             FROM event_recipe_entries
+             JOIN courses ON courses.id = event_recipe_entries.course_id
+             JOIN meal_services ON meal_services.id = courses.meal_service_id
+             JOIN events ON events.id = meal_services.event_id
+             JOIN recipes ON recipes.id = event_recipe_entries.recipe_id
+             WHERE event_recipe_entries.id = ?1",
+            [entry_id],
+            |row| Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            )),
+        ).map_err(|error| error.to_string())?;
+    let recipe_yield = recipe_yield.ok_or("This Recipe is incomplete.")?;
+    if recipe_yield <= 0 {
+        return Err("This Recipe is incomplete.".into());
+    }
+
+    let lines = RecipeStore::load_ingredient_lines(connection, recipe_id)?;
+    if lines.is_empty() {
+        return Err("This Recipe is incomplete.".into());
+    }
+    let mut steps = Vec::new();
+    let mut statement = connection.prepare(
+        "SELECT text FROM recipe_steps WHERE recipe_id = ?1 ORDER BY position",
+    ).map_err(|error| error.to_string())?;
+    for row in statement.query_map([recipe_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())? {
+        steps.push(row.map_err(|error| error.to_string())?);
+    }
+
+    let french = language == "fr";
+    let event_label = if french { "Événement" } else { "Event" };
+    let service_label = if french { "Service" } else { "Meal service" };
+    let course_label = if french { "Cours" } else { "Course" };
+    let recipe_label = if french { "Recette" } else { "Recipe" };
+    let guests_label = if french { "Invités" } else { "Guests" };
+    let servings_label = if french { "parts" } else { "servings" };
+    let ingredients_label = if french { "Ingrédients" } else { "Ingredients" };
+    let preparation_label = if french { "Préparation" } else { "Preparation" };
+    let mut text_lines = vec![
+        format!("{event_label}: {event_name}"),
+        format!("{service_label}: {service_name}"),
+        format!("{course_label}: {course_name}"),
+        format!("{guests_label}: {guest_count} {servings_label}"),
+        format!("{recipe_label}: {title}"),
+    ];
+    if let Some(description) = description {
+        text_lines.push("Description".into());
+        text_lines.push(description);
+    }
+    text_lines.push(ingredients_label.into());
+    for line in &lines {
+        let amount = if let Some(qualitative) = &line.qualitative_amount {
+            qualitative.clone()
+        } else if let Some(quantity) = &line.quantity {
+            let scaled = scale_quantity_for_display(quantity, recipe_yield, guest_count)?;
+            if let Some(unit) = &line.unit {
+                format!("{} {}", pdf_decimal(&scaled, language), pdf_unit_label(unit, language))
+            } else {
+                pdf_decimal(&scaled, language)
+            }
+        } else {
+            String::new()
+        };
+        text_lines.push(if amount.is_empty() {
+            line.ingredient.name.clone()
+        } else {
+            format!("{}: {}", line.ingredient.name, amount)
+        });
+    }
+    if !steps.is_empty() {
+        text_lines.push(preparation_label.into());
+        for (index, step) in steps.iter().enumerate() {
+            text_lines.push(format!("{}. {}", index + 1, step));
+        }
+    }
+
+    write_pdf(recipe_label, text_lines, output_path)
+}
+
+fn write_pdf(title: &str, text_lines: Vec<String>, output_path: &str) -> Result<(), String> {
     const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
     let font = ParsedFont::from_bytes(FONT_BYTES, 0, &mut Vec::new())
         .ok_or("The PDF font could not be loaded.")?;
-    let mut document = PdfDocument::new(title_label);
+    let mut document = PdfDocument::new(title);
     let font_id = document.add_font(&font);
 
     let mut wrapped_lines = Vec::new();
@@ -1890,7 +2014,8 @@ pub fn run() {
             list_events,
             save_event,
             delete_event,
-            export_recipe_pdf
+            export_recipe_pdf,
+            export_event_recipe_pdf
         ])
         .run(tauri::generate_context!())
         .expect("error while running Recettes");
@@ -1899,6 +2024,98 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_event_scaled_recipe_pdf_with_context_and_authored_instructions() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store.create_ingredient("Flour").expect("create Flour");
+        let salt = recipe_store.create_ingredient("Salt").expect("create Salt");
+        let recipe = recipe_store.save(RecipeInput {
+            id: None,
+            title: "Pain français".into(),
+            description: None,
+            recipe_yield: Some(4),
+            prep_time_minutes: None,
+            cook_time_minutes: None,
+            steps: vec!["Mixer la pâte".into(), "Cuire pendant 30 minutes".into()],
+            tags: vec![],
+            ingredient_lines: vec![
+                RecipeIngredientLineInput {
+                    ingredient_id: flour.id,
+                    quantity: Some("1".into()),
+                    qualitative_amount: None,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::Mass,
+                        value: "kg".into(),
+                    }),
+                },
+                RecipeIngredientLineInput {
+                    ingredient_id: salt.id,
+                    quantity: None,
+                    qualitative_amount: Some("au goût".into()),
+                    unit: None,
+                },
+            ],
+        }).expect("save complete Recipe");
+
+        let event = event_store.save(EventInput {
+            id: None,
+            name: "Dîner d’été".into(),
+            guest_count: 8,
+            meal_services: vec![MealServiceInput {
+                id: None,
+                name: "Dîner".into(),
+                date_time: None,
+                guest_count: None,
+                position: 0,
+                courses: vec![CourseInput {
+                    id: None,
+                    name: "Plat".into(),
+                    guest_count: None,
+                    position: 0,
+                    entries: vec![EventRecipeEntryInput {
+                        id: None,
+                        recipe_id: recipe.id,
+                        guest_count: Some(6),
+                        position: 0,
+                    }],
+                }],
+            }],
+        }).expect("save Event");
+        let entry_id = event.meal_services[0].courses[0].entries[0].id;
+        let output_path = temporary_directory.path().join("event-recipe.pdf");
+        let connection = recipe_store.connection().expect("open test database");
+        export_event_recipe_pdf_to_connection(
+            &connection,
+            entry_id,
+            "fr",
+            output_path.to_string_lossy().as_ref(),
+        ).expect("export Event-scaled Recipe PDF");
+
+        let pdf = std::fs::read(output_path).expect("read PDF");
+        let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
+            .expect("parse exported PDF");
+        let text = parsed.extract_text().into_iter().flatten().collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Dîner d’été"));
+        assert!(text.contains("Événement"));
+        assert!(text.contains("Service"));
+        assert!(text.contains("Cours"));
+        assert!(text.contains("Ingrédients"));
+        assert!(text.contains("Préparation"));
+        assert!(text.contains("Dîner"));
+        assert!(text.contains("Plat"));
+        assert!(text.contains("6 parts"));
+        assert!(text.contains("Flour: 1,5 kg"));
+        assert!(text.contains("Salt: au goût"));
+        assert!(text.find("Flour:").unwrap() < text.find("Salt:").unwrap());
+        assert!(text.find("Mixer la pâte").unwrap() < text.find("Cuire pendant 30 minutes").unwrap());
+    }
 
     #[test]
     fn exports_complete_recipe_pdf_at_base_yield_with_order_and_localized_labels() {

@@ -256,6 +256,7 @@ const copy = {
     recipeEntries: 'Recipe entries',
     recipeEntryGuestCount: 'Recipe-entry guest count',
     scaledIngredients: 'Scaled ingredients',
+    exportEventRecipePdf: 'Export Recipe PDF',
     shoppingList: 'Shopping list',
     combinedEventTotal: 'Combined Event total',
     noEligibleRecipes: 'Complete a Recipe before adding it to an Event.',
@@ -367,6 +368,7 @@ const copy = {
     recipeEntries: 'Entrées de recette',
     recipeEntryGuestCount: 'Invités de la recette',
     scaledIngredients: 'Ingrédients ajustés',
+    exportEventRecipePdf: 'Exporter la recette en PDF',
     shoppingList: 'Liste de courses',
     combinedEventTotal: 'Total combiné de l’événement',
     noEligibleRecipes: 'Complétez une recette avant de l’ajouter à un événement.',
@@ -1082,6 +1084,25 @@ function App() {
                                             </li>
                                           ))}
                                         </ul>
+                                        <button
+                                          type="button"
+                                          className="button button-secondary"
+                                          onClick={async () => {
+                                            const outputPath = await save({
+                                              defaultPath: `${entry.recipeTitle}.pdf`,
+                                              filters: [{ name: 'PDF', extensions: ['pdf'] }],
+                                            })
+                                            if (outputPath) {
+                                              await invoke('export_event_recipe_pdf', {
+                                                entryId: entry.id,
+                                                language,
+                                                outputPath,
+                                              })
+                                            }
+                                          }}
+                                        >
+                                          {text.exportEventRecipePdf}
+                                        </button>
                                       </li>
                                     ))}
                                   </ul>

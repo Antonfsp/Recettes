@@ -598,6 +598,10 @@ function installTauriSettingsBridge() {
       return undefined
     }
 
+    if (command === 'export_event_recipe_pdf') {
+      return undefined
+    }
+
     throw new Error(`Unexpected Tauri command: ${command}`)
   }) as typeof invoke)
 }
@@ -858,6 +862,40 @@ describe('first-run experience', () => {
       await waitFor(() => expect(document.documentElement).toHaveAttribute('lang', 'fr'))
       await user.click(screen.getByRole('button', { name: 'Recettes' }))
       expect(await screen.findByText('1 feuille')).toBeVisible()
+    })
+  })
+
+  it('exports an Event Recipe entry with its context and effective guest count', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO ingredients (id, name) VALUES (1, 'Flour'), (2, 'Salt');
+      INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Bread', 4);
+      INSERT INTO recipe_ingredient_lines
+        (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+        VALUES (1, 0, 1, '1', 'mass', 'kg'), (1, 1, 2, NULL, NULL, NULL);
+      UPDATE recipe_ingredient_lines SET qualitative_amount = 'to taste' WHERE position = 1;
+      INSERT INTO recipe_steps (recipe_id, position, text) VALUES (1, 0, 'Mix the dough');
+      INSERT INTO events (id, name, guest_count) VALUES (1, 'Summer dinner', 8);
+      INSERT INTO meal_services (id, event_id, name, guest_count, position) VALUES
+        (1, 1, 'Dinner', NULL, 0);
+      INSERT INTO courses (id, meal_service_id, name, guest_count, position) VALUES
+        (1, 1, 'Main', NULL, 0);
+      INSERT INTO event_recipe_entries (id, course_id, recipe_id, guest_count, position) VALUES
+        (1, 1, 1, 6, 0);
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+
+    expect(await screen.findByRole('heading', { name: 'Summer dinner' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Export Recipe PDF' }))
+
+    expect(invoke).toHaveBeenCalledWith('export_event_recipe_pdf', {
+      entryId: 1,
+      language: 'en',
+      outputPath: '/tmp/recipe.pdf',
     })
   })
 
