@@ -257,6 +257,7 @@ const copy = {
     recipeEntryGuestCount: 'Recipe-entry guest count',
     scaledIngredients: 'Scaled ingredients',
     exportEventRecipePdf: 'Export Recipe PDF',
+    exportEventPdf: 'Export Event PDF',
     shoppingList: 'Shopping list',
     combinedEventTotal: 'Combined Event total',
     noEligibleRecipes: 'Complete a Recipe before adding it to an Event.',
@@ -369,6 +370,7 @@ const copy = {
     recipeEntryGuestCount: 'Invités de la recette',
     scaledIngredients: 'Ingrédients ajustés',
     exportEventRecipePdf: 'Exporter la recette en PDF',
+    exportEventPdf: 'Exporter l’événement en PDF',
     shoppingList: 'Liste de courses',
     combinedEventTotal: 'Total combiné de l’événement',
     noEligibleRecipes: 'Complétez une recette avant de l’ajouter à un événement.',
@@ -1159,6 +1161,25 @@ function App() {
                             </section>
                           </section>
                         )}
+                        <button
+                          type="button"
+                          className="button button-secondary"
+                          onClick={async () => {
+                            const outputPath = await save({
+                              defaultPath: `${event.name}.pdf`,
+                              filters: [{ name: 'PDF', extensions: ['pdf'] }],
+                            })
+                            if (outputPath) {
+                              await invoke('export_event_pdf', {
+                                eventId: event.id,
+                                language,
+                                outputPath,
+                              })
+                            }
+                          }}
+                        >
+                          {text.exportEventPdf}
+                        </button>
                         <button type="button" className="button button-secondary" onClick={() => handleDeleteEvent(event.id)}>
                           {text.deleteEvent}
                         </button>

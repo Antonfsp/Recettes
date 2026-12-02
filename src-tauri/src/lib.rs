@@ -1937,6 +1937,130 @@ fn export_event_recipe_pdf_to_connection(
     write_pdf(recipe_label, text_lines, output_path)
 }
 
+#[tauri::command]
+fn export_event_pdf(
+    event_id: i64,
+    language: String,
+    output_path: String,
+    store: State<'_, EventStore>,
+) -> Result<(), String> {
+    let connection = store.connection()
+        .map_err(|error| error.to_string())?;
+
+    export_event_pdf_to_connection(&connection, event_id, &language, &output_path)
+}
+
+fn export_event_pdf_to_connection(
+    connection: &Connection,
+    event_id: i64,
+    language: &str,
+    output_path: &str,
+) -> Result<(), String> {
+    let event = EventStore::load(connection, event_id)?;
+    let french = language == "fr";
+    let event_label = if french { "Événement" } else { "Event" };
+    let guests_label = if french { "Invités" } else { "Guests" };
+    let servings_label = if french { "parts" } else { "servings" };
+    let menu_label = if french { "Menu" } else { "Menu" };
+    let service_label = if french { "Service" } else { "Meal service" };
+    let course_label = if french { "Cours" } else { "Course" };
+    let recipe_label = if french { "Recette" } else { "Recipe" };
+    let no_services_label = if french { "Aucun service repas" } else { "No Meal services" };
+    let no_entries_label = if french { "Aucune recette prévue" } else { "No Recipe entries" };
+    let no_ingredients_label = if french {
+        "Aucun ingrédient nécessaire"
+    } else {
+        "No ingredients required"
+    };
+    let shopping_label = if french { "Liste de courses" } else { "Shopping list" };
+    let subtotal_label = if french { "Sous-total" } else { "Subtotal" };
+    let event_total_label = if french {
+        "Total combiné de l’événement"
+    } else {
+        "Combined Event total"
+    };
+    let mut text_lines = vec![
+        format!("{event_label}: {}", event.name),
+        format!("{guests_label}: {} {servings_label}", event.guest_count),
+        menu_label.into(),
+    ];
+
+    if event.meal_services.is_empty() {
+        text_lines.push(no_services_label.into());
+    }
+    for service in &event.meal_services {
+        text_lines.push(format!("{service_label}: {}", service.name));
+        if service.courses.is_empty() {
+            text_lines.push(no_entries_label.into());
+        }
+        for course in &service.courses {
+            text_lines.push(format!("{course_label}: {}", course.name));
+            if course.entries.is_empty() {
+                text_lines.push(no_entries_label.into());
+            }
+            for entry in &course.entries {
+                text_lines.push(format!("{recipe_label}: {}", entry.recipe_title));
+            }
+        }
+    }
+
+    text_lines.push(shopping_label.into());
+    for service_total in &event.shopping_list.meal_services {
+        text_lines.push(if french {
+            format!("{subtotal_label}: {}", service_total.name)
+        } else {
+            format!("{} {subtotal_label}", service_total.name)
+        });
+        if !append_pdf_shopping_lines(
+            &mut text_lines,
+            &service_total.numeric_lines,
+            &service_total.qualitative_lines,
+            language,
+        )? {
+            text_lines.push(no_ingredients_label.into());
+        }
+    }
+    text_lines.push(event_total_label.into());
+    if !append_pdf_shopping_lines(
+        &mut text_lines,
+        &event.shopping_list.event_total.numeric_lines,
+        &event.shopping_list.event_total.qualitative_lines,
+        language,
+    )? {
+        text_lines.push(no_ingredients_label.into());
+    }
+
+    write_pdf(event_label, text_lines, output_path)
+}
+
+fn append_pdf_shopping_lines(
+    text_lines: &mut Vec<String>,
+    numeric_lines: &[ShoppingLine],
+    qualitative_lines: &[ShoppingLine],
+    language: &str,
+) -> Result<bool, String> {
+    for line in numeric_lines {
+        let amount = line.display_quantity.as_deref()
+            .ok_or("Numeric shopping totals require a quantity.")?;
+        let amount = pdf_decimal(amount, language);
+        let text = if let Some(unit) = &line.unit {
+            format!("{}: {} {}", line.ingredient.name, amount, pdf_unit_label(unit, language))
+        } else {
+            format!("{}: {}", line.ingredient.name, amount)
+        };
+        text_lines.push(text);
+    }
+    for line in qualitative_lines {
+        text_lines.push(format!(
+            "{}: {}",
+            line.ingredient.name,
+            line.qualitative_amount.as_deref()
+                .ok_or("Qualitative shopping totals require an amount.")?
+        ));
+    }
+    Ok(!numeric_lines.is_empty() || !qualitative_lines.is_empty())
+}
+
 fn write_pdf(title: &str, text_lines: Vec<String>, output_path: &str) -> Result<(), String> {
     const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
     let font = ParsedFont::from_bytes(FONT_BYTES, 0, &mut Vec::new())
@@ -2015,7 +2139,8 @@ pub fn run() {
             save_event,
             delete_event,
             export_recipe_pdf,
-            export_event_recipe_pdf
+            export_event_recipe_pdf,
+            export_event_pdf
         ])
         .run(tauri::generate_context!())
         .expect("error while running Recettes");
@@ -2115,6 +2240,170 @@ mod tests {
         assert!(text.contains("Salt: au goût"));
         assert!(text.find("Flour:").unwrap() < text.find("Salt:").unwrap());
         assert!(text.find("Mixer la pâte").unwrap() < text.find("Cuire pendant 30 minutes").unwrap());
+    }
+
+    #[test]
+    fn exports_event_planning_pdf_with_ordered_menu_and_service_totals() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store.create_ingredient("Flour").expect("create Flour");
+        let salt = recipe_store.create_ingredient("Salt").expect("create Salt");
+        let recipe = recipe_store.save(RecipeInput {
+            id: None,
+            title: "Bread".into(),
+            description: None,
+            recipe_yield: Some(4),
+            prep_time_minutes: None,
+            cook_time_minutes: None,
+            steps: vec!["PRIVATE METHOD".into()],
+            tags: vec![],
+            ingredient_lines: vec![
+                RecipeIngredientLineInput {
+                    ingredient_id: flour.id,
+                    quantity: Some("1".into()),
+                    qualitative_amount: None,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::Mass,
+                        value: "kg".into(),
+                    }),
+                },
+                RecipeIngredientLineInput {
+                    ingredient_id: salt.id,
+                    quantity: None,
+                    qualitative_amount: Some("to taste".into()),
+                    unit: None,
+                },
+            ],
+        }).expect("save complete Recipe");
+        let event = event_store.save(EventInput {
+            id: None,
+            name: "Spring dinner".into(),
+            guest_count: 10,
+            meal_services: vec![
+                MealServiceInput {
+                    id: None,
+                    name: "Brunch".into(),
+                    date_time: None,
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "First course".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![EventRecipeEntryInput {
+                            id: None,
+                            recipe_id: recipe.id,
+                            guest_count: Some(8),
+                            position: 0,
+                        }],
+                    }],
+                },
+                MealServiceInput {
+                    id: None,
+                    name: "Dinner".into(),
+                    date_time: None,
+                    guest_count: Some(6),
+                    position: 1,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Main course".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![EventRecipeEntryInput {
+                            id: None,
+                            recipe_id: recipe.id,
+                            guest_count: None,
+                            position: 0,
+                        }],
+                    }],
+                },
+            ],
+        }).expect("save Event");
+
+        let output_path = temporary_directory.path().join("event.pdf");
+        let connection = recipe_store.connection().expect("open test database");
+        export_event_pdf_to_connection(
+            &connection,
+            event.id,
+            "en",
+            output_path.to_string_lossy().as_ref(),
+        ).expect("export Event planning PDF");
+
+        let pdf = std::fs::read(output_path).expect("read PDF");
+        let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
+            .expect("parse exported PDF");
+        let text = parsed.extract_text().into_iter().flatten().collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Spring dinner"));
+        assert!(text.contains("Brunch"));
+        assert!(text.contains("First course"));
+        assert!(text.contains("Bread"));
+        assert!(text.contains("Dinner"));
+        assert!(text.contains("Main course"));
+        assert!(text.contains("Brunch Subtotal"));
+        assert!(text.contains("2 kg"));
+        assert!(text.contains("Dinner Subtotal"));
+        assert!(text.contains("1.5 kg"));
+        assert!(text.contains("Combined Event total"));
+        assert!(text.contains("3.5 kg"));
+        assert!(text.find("Brunch").unwrap() < text.find("Dinner").unwrap());
+        assert!(!text.contains("PRIVATE METHOD"));
+    }
+
+    #[test]
+    fn exports_empty_event_planning_structure_with_localized_empty_requirements() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let event = event_store.save(EventInput {
+            id: None,
+            name: "Goûter".into(),
+            guest_count: 4,
+            meal_services: vec![MealServiceInput {
+                id: None,
+                name: "Collation".into(),
+                date_time: None,
+                guest_count: None,
+                position: 0,
+                courses: vec![CourseInput {
+                    id: None,
+                    name: "Dessert".into(),
+                    guest_count: None,
+                    position: 0,
+                    entries: vec![],
+                }],
+            }],
+        }).expect("save incomplete Event");
+
+        let output_path = temporary_directory.path().join("empty-event.pdf");
+        let connection = recipe_store.connection().expect("open test database");
+        export_event_pdf_to_connection(
+            &connection,
+            event.id,
+            "fr",
+            output_path.to_string_lossy().as_ref(),
+        ).expect("export incomplete Event");
+
+        let pdf = std::fs::read(output_path).expect("read PDF");
+        let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
+            .expect("parse exported PDF");
+        let text = parsed.extract_text().into_iter().flatten().collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Événement: Goûter"));
+        assert!(text.contains("Service: Collation"));
+        assert!(text.contains("Cours: Dessert"));
+        assert!(text.contains("Aucune recette prévue"));
+        assert!(text.contains("Sous-total: Collation"));
+        assert!(text.contains("Aucun ingrédient nécessaire"));
+        assert!(text.contains("Total combiné de l’événement"));
     }
 
     #[test]

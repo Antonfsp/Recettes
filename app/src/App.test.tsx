@@ -602,6 +602,10 @@ function installTauriSettingsBridge() {
       return undefined
     }
 
+    if (command === 'export_event_pdf') {
+      return undefined
+    }
+
     throw new Error(`Unexpected Tauri command: ${command}`)
   }) as typeof invoke)
 }
@@ -894,6 +898,31 @@ describe('first-run experience', () => {
 
     expect(invoke).toHaveBeenCalledWith('export_event_recipe_pdf', {
       entryId: 1,
+      language: 'en',
+      outputPath: '/tmp/recipe.pdf',
+    })
+  })
+
+  it('exports an Event planning PDF even when its menu has no Recipes', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO events (id, name, guest_count) VALUES (1, 'Garden party', 12);
+      INSERT INTO meal_services (id, event_id, name, guest_count, position) VALUES
+        (1, 1, 'Lunch', NULL, 0);
+      INSERT INTO courses (id, meal_service_id, name, guest_count, position) VALUES
+        (1, 1, 'Dessert', NULL, 0);
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+    expect(await screen.findByRole('heading', { name: 'Garden party' })).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Export Event PDF' }))
+
+    expect(invoke).toHaveBeenCalledWith('export_event_pdf', {
+      eventId: 1,
       language: 'en',
       outputPath: '/tmp/recipe.pdf',
     })
