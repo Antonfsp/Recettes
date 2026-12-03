@@ -20,6 +20,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 type Settings = {
   languagePreference: string
   themePreference: string
+  exportTemplate: string
 }
 
 type Ingredient = {
@@ -77,7 +78,8 @@ function installTemporarySettingsDatabase() {
     CREATE TABLE settings (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       language_preference TEXT NOT NULL DEFAULT 'system',
-      theme_preference TEXT NOT NULL DEFAULT 'system'
+      theme_preference TEXT NOT NULL DEFAULT 'system',
+      export_template TEXT NOT NULL DEFAULT 'cookbook'
     );
     INSERT INTO settings (id) VALUES (1);
     CREATE TABLE recipes (
@@ -433,15 +435,15 @@ function installTauriSettingsBridge() {
   vi.mocked(invoke).mockImplementation((async (command: string, args?: unknown) => {
     if (command === 'load_settings') {
       return database.prepare(
-        'SELECT language_preference AS languagePreference, theme_preference AS themePreference FROM settings WHERE id = 1',
+        'SELECT language_preference AS languagePreference, theme_preference AS themePreference, export_template AS exportTemplate FROM settings WHERE id = 1',
       ).get()
     }
 
     if (command === 'save_settings') {
       const settings = args as Settings
       database.prepare(
-        'UPDATE settings SET language_preference = ?, theme_preference = ? WHERE id = 1',
-      ).run(settings.languagePreference, settings.themePreference)
+        'UPDATE settings SET language_preference = ?, theme_preference = ?, export_template = ? WHERE id = 1',
+      ).run(settings.languagePreference, settings.themePreference, settings.exportTemplate)
       return undefined
     }
 
@@ -1435,8 +1437,8 @@ describe('first-run experience', () => {
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Couverts par défaut' }), { target: { value: '12' } })
     await user.click(screen.getByRole('button', { name: 'Ajouter un service' }))
     await user.type(screen.getByRole('textbox', { name: 'Nom du service' }), 'Dîner')
-    await user.click(screen.getByRole('button', { name: 'Ajouter un cours' }))
-    await user.type(screen.getByRole('textbox', { name: 'Nom du cours' }), 'Plat')
+    await user.click(screen.getByRole('button', { name: 'Ajouter un plat' }))
+    await user.type(screen.getByRole('textbox', { name: 'Nom du plat' }), 'Plat')
     await user.click(screen.getByRole('button', { name: 'Enregistrer l’événement' }))
 
     expect(await screen.findByRole('heading', { name: 'Dîner d’été' })).toBeVisible()

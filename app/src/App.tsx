@@ -7,9 +7,12 @@ type Language = 'en' | 'fr'
 type Theme = 'system' | 'light' | 'dark'
 type Screen = 'recipes' | 'ingredients' | 'events' | 'archived' | 'settings' | 'new-recipe' | 'new-event'
 
+type ExportTemplate = 'cookbook' | 'kitchen_sheet'
+
 type Settings = {
   languagePreference: 'system' | Language
   themePreference: Theme
+  exportTemplate: ExportTemplate
 }
 
 type Ingredient = {
@@ -181,6 +184,7 @@ const copy = {
     searchEvents: 'Search Events',
     searchEventsPlaceholder: 'Event, meal service, Course, or Recipe',
     noEventSearchResults: 'No Events match your search.',
+    searchIngredients: 'Search ingredients',
     language: 'Language',
     systemLanguage: 'Follow system language',
     english: 'English',
@@ -189,6 +193,9 @@ const copy = {
     systemTheme: 'Follow system appearance',
     lightTheme: 'Light',
     darkTheme: 'Dark',
+    exportTemplate: 'PDF export template',
+    cookbookTemplate: 'Cookbook',
+    kitchenSheetTemplate: 'Kitchen sheet',
     loadError: 'The application settings could not be loaded.',
     saveError: 'Your settings could not be saved.',
     recipeEntryTitle: 'Add a recipe',
@@ -326,8 +333,9 @@ const copy = {
     eventsTitle: 'Planifiez vos événements',
     eventsDescription: 'Composez un menu à partir de votre bibliothèque pour chaque repas.',
     searchEvents: 'Rechercher des événements',
-    searchEventsPlaceholder: 'Événement, repas, cours ou recette',
+    searchEventsPlaceholder: 'Événement, repas, plat ou recette',
     noEventSearchResults: 'Aucun événement ne correspond à la recherche.',
+    searchIngredients: 'Rechercher des ingrédients',
     language: 'Langue',
     systemLanguage: 'Suivre la langue du système',
     english: 'Anglais',
@@ -336,6 +344,9 @@ const copy = {
     systemTheme: 'Suivre l’apparence du système',
     lightTheme: 'Clair',
     darkTheme: 'Sombre',
+    exportTemplate: 'Modèle d’export PDF',
+    cookbookTemplate: 'Livre de recettes',
+    kitchenSheetTemplate: 'Fiche de cuisine',
     loadError: 'Les paramètres de l’application n’ont pas pu être chargés.',
     saveError: 'Les paramètres n’ont pas pu être enregistrés.',
     recipeEntryTitle: 'Ajouter une recette',
@@ -398,11 +409,11 @@ const copy = {
     moveDown: 'Descendre',
     remove: 'Retirer',
     mealService: 'Service',
-    course: 'Cours',
+    course: 'Plat',
     chooseRecipe: 'Choisir une recette',
     noRecipeSearchResults: 'Aucune recette ne correspond à votre recherche.',
     eventEntryTitle: 'Planifier un événement',
-    eventEntryDescription: 'Créez un plan d’événement avec des services et des cours.',
+    eventEntryDescription: 'Créez un plan d’événement avec des services et des plats.',
     backToRecipes: 'Retour aux recettes',
     backToEvents: 'Retour aux événements',
     eventName: 'Nom de l’événement',
@@ -413,20 +424,20 @@ const copy = {
     mealServiceName: 'Nom du service',
     mealServiceDateTime: 'Date et heure',
     mealServiceGuestCount: 'Couverts du service',
-    addCourse: 'Ajouter un cours',
-    courseName: 'Nom du cours',
-    courseGuestCount: 'Couverts du cours',
+    addCourse: 'Ajouter un plat',
+    courseName: 'Nom du plat',
+    courseGuestCount: 'Couverts du plat',
     recipe: 'Recette',
-    addRecipeToCourse: 'Ajouter au cours',
+    addRecipeToCourse: 'Ajouter au plat',
     recipeEntries: 'Entrées de recette',
     recipeEntryGuestCount: 'Couverts de la recette',
     inheritedFromEvent: 'Hérité de l’événement',
     inheritedFromService: 'Hérité du service',
-    inheritedFromCourse: 'Hérité du cours',
+    inheritedFromCourse: 'Hérité du plat',
     moveServiceUp: 'Monter le service',
     moveServiceDown: 'Descendre le service',
-    moveCourseUp: 'Monter le cours',
-    moveCourseDown: 'Descendre le cours',
+    moveCourseUp: 'Monter le plat',
+    moveCourseDown: 'Descendre le plat',
     moveRecipeUp: 'Monter la recette',
     moveRecipeDown: 'Descendre la recette',
     exportEventPdf: 'Exporter l’événement en PDF',
@@ -473,6 +484,59 @@ function isIngredientUnitKind(value: string | undefined): value is IngredientUni
   return value === 'mass' || value === 'volume' || value === 'builtInCount' || value === 'customCount'
 }
 
+function ingredientGroups(ingredients: Ingredient[], search: string, language: Language): Array<[string, Ingredient[]]> {
+  const query = search.trim().toLocaleLowerCase(language)
+  const groups = new Map<string, Ingredient[]>()
+  for (const ingredient of ingredients) {
+    if (query && !ingredient.name.toLocaleLowerCase(language).includes(query)) continue
+    const letter = ingredient.name.trim().charAt(0).toLocaleUpperCase(language) || '#'
+    const group = groups.get(letter)
+    if (group) group.push(ingredient)
+    else groups.set(letter, [ingredient])
+  }
+  return [...groups.entries()]
+    .sort(([left], [right]) => left.localeCompare(right, language))
+    .map(([letter, items]) => [
+      letter,
+      [...items].sort((left, right) =>
+        left.name.localeCompare(right.name, language, { sensitivity: 'base' }),
+      ),
+    ])
+}
+
+function RenameIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M4 13.6V16h2.4l7.1-7.1-2.4-2.4L4 13.6Z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+      <path d="m13.9 4.9 1.2-1.2a1.4 1.4 0 0 1 2 2l-1.2 1.2" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+function ArchiveIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M3.5 5.5h13M5.5 5.5v9.5h9V5.5M8 8.5v4M12 8.5v4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+function CheckIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="m4.5 10.5 3.5 3.5 7.5-8" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+function CloseIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="m5.5 5.5 9 9M14.5 5.5l-9 9" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
+  )
+}
+
 function App() {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [recipes, setRecipes] = useState<Recipe[]>([])
@@ -481,6 +545,7 @@ function App() {
   const [archivedIngredients, setArchivedIngredients] = useState<ArchivedIngredient[]>([])
   const [recipeSearch, setRecipeSearch] = useState('')
   const [eventSearch, setEventSearch] = useState('')
+  const [ingredientSearch, setIngredientSearch] = useState('')
   const [recipeDraft, setRecipeDraft] = useState<RecipeDraft | null>(null)
   const [events, setEvents] = useState<EventPlan[]>([])
   const [eventDraft, setEventDraft] = useState<EventDraft | null>(null)
@@ -607,6 +672,7 @@ function App() {
     : [...recipes].sort((left, right) =>
         left.title.localeCompare(right.title, language, { sensitivity: 'base' }),
       )
+  const ingredientSections = ingredientGroups(ingredients, ingredientSearch, language)
 
   function openRecipeForm(recipe?: Recipe) {
     setRecipeError(null)
@@ -1183,67 +1249,106 @@ function App() {
               <h1 id="page-title">{text.ingredients}</h1>
             </div>
             {archivedError && <p className="recipe-error" role="alert">{archivedError}</p>}
-            <form className="ingredient-create-form" onSubmit={handleAddIngredient}>
-              <label>
-                <span>{text.newIngredientName}</span>
+            <div className="ingredient-toolbar">
+              <label className="ingredient-search">
+                <span className="sr-only">{text.searchIngredients}</span>
                 <input
-                  aria-label={text.newIngredientName}
-                  required
-                  value={ingredientName}
-                  onChange={(event) => setIngredientName(event.target.value)}
+                  type="search"
+                  value={ingredientSearch}
+                  placeholder={text.searchIngredients}
+                  onChange={(event) => setIngredientSearch(event.target.value)}
                 />
               </label>
-              <button type="submit" className="button button-primary">{text.addIngredient}</button>
-            </form>
+              <form className="ingredient-create-form" onSubmit={handleAddIngredient}>
+                <label>
+                  <span className="sr-only">{text.newIngredientName}</span>
+                  <input
+                    aria-label={text.newIngredientName}
+                    placeholder={text.newIngredientName}
+                    required
+                    value={ingredientName}
+                    onChange={(event) => setIngredientName(event.target.value)}
+                  />
+                </label>
+                <button type="submit" className="button button-primary">{text.addIngredient}</button>
+              </form>
+            </div>
             {ingredientError && <p className="recipe-error" role="alert">{ingredientError}</p>}
-            <ul className="ingredient-catalog">
-              {ingredients.map((ingredient) => (
-                <li key={ingredient.id}>
-                  {editingIngredientId === ingredient.id ? (
-                    <form className="ingredient-rename-form" onSubmit={handleRenameIngredient}>
-                      <label>
-                        <span>{text.ingredientName}</span>
-                        <input
-                          required
-                          value={editingIngredientName}
-                          onChange={(event) => setEditingIngredientName(event.target.value)}
-                        />
-                      </label>
-                      <button type="submit" className="button button-primary">{text.saveIngredient}</button>
-                      <button
-                        type="button"
-                        className="button button-secondary"
-                        onClick={() => setEditingIngredientId(null)}
-                      >
-                        {text.cancel}
-                      </button>
-                    </form>
-                  ) : (
-                    <>
-                      <span>{ingredient.name}</span>
-                      <button
-                        type="button"
-                        className="button button-secondary"
-                        onClick={() => {
-                          setEditingIngredientId(ingredient.id)
-                          setEditingIngredientName(ingredient.name)
-                        }}
-                      >
-                        {text.renameIngredient} {ingredient.name}
-                      </button>
-                      <button
-                        type="button"
-                        className="button button-secondary"
-                        aria-label={`${text.archive} ${ingredient.name}`}
-                        onClick={() => archiveIngredient(ingredient.id)}
-                      >
-                        {text.archive}
-                      </button>
-                    </>
-                  )}
-                </li>
-              ))}
-            </ul>
+            {ingredientSections.length === 0 ? (
+              <p className="empty-list-label">{text.noIngredientSearchResults}</p>
+            ) : (
+              <div className="ingredient-index-groups">
+                {ingredientSections.map(([letter, items]) => (
+                  <section className="ingredient-index-group" key={letter}>
+                    <h2 className="ingredient-index-letter">{letter} <span>{items.length}</span></h2>
+                    <ul className="ingredient-index-list">
+                      {items.map((ingredient) => (
+                        <li className="ingredient-index-row" key={ingredient.id}>
+                          {editingIngredientId === ingredient.id ? (
+                            <form className="ingredient-index-rename" onSubmit={handleRenameIngredient}>
+                              <label className="sr-only" htmlFor={`ingredient-name-${ingredient.id}`}>
+                                {text.ingredientName}
+                              </label>
+                              <input
+                                id={`ingredient-name-${ingredient.id}`}
+                                required
+                                autoFocus
+                                value={editingIngredientName}
+                                onChange={(event) => setEditingIngredientName(event.target.value)}
+                              />
+                              <button
+                                type="submit"
+                                className="icon-button"
+                                aria-label={text.saveIngredient}
+                                title={text.saveIngredient}
+                              >
+                                <CheckIcon />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-button"
+                                aria-label={text.cancel}
+                                title={text.cancel}
+                                onClick={() => setEditingIngredientId(null)}
+                              >
+                                <CloseIcon />
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <span className="ingredient-index-name">{ingredient.name}</span>
+                              <span className="ingredient-index-actions">
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  aria-label={`${text.renameIngredient} ${ingredient.name}`}
+                                  title={text.renameIngredient}
+                                  onClick={() => {
+                                    setEditingIngredientId(ingredient.id)
+                                    setEditingIngredientName(ingredient.name)
+                                  }}
+                                >
+                                  <RenameIcon />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-button icon-button-danger"
+                                  aria-label={`${text.archive} ${ingredient.name}`}
+                                  title={text.archive}
+                                  onClick={() => archiveIngredient(ingredient.id)}
+                                >
+                                  <ArchiveIcon />
+                                </button>
+                              </span>
+                            </>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                ))}
+              </div>
+            )}
           </section>
         )}
 
@@ -1783,6 +1888,22 @@ function App() {
                   <option value="system">{text.systemTheme}</option>
                   <option value="light">{text.lightTheme}</option>
                   <option value="dark">{text.darkTheme}</option>
+                </select>
+              </label>
+              <label>
+                <span>{text.exportTemplate}</span>
+                <select
+                  aria-label={text.exportTemplate}
+                  value={settings.exportTemplate}
+                  onChange={(event) => {
+                    const nextSettings = { ...settings, exportTemplate: event.target.value as ExportTemplate }
+                    void invoke('save_settings', nextSettings)
+                      .then(() => setSettings(nextSettings))
+                      .catch(() => setError(text.saveError))
+                  }}
+                >
+                  <option value="cookbook">{text.cookbookTemplate}</option>
+                  <option value="kitchen_sheet">{text.kitchenSheetTemplate}</option>
                 </select>
               </label>
             </div>

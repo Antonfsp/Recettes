@@ -1,3 +1,4 @@
+#[cfg(test)]
 use printpdf::*;
 use rusqlite::backup::Backup;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -5,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 use tauri::{Manager, State};
+
+mod pdf;
 
 fn copy_sqlite_library(
     source_path: &std::path::Path,
@@ -70,18 +73,29 @@ fn restore_library_backup_file(
     validate_library_database(&temporary_path)?;
 
     if let Ok(current) = Connection::open(database_path) {
+        let _ = ensure_settings_export_template_column(&current);
         let settings = current
             .query_row(
-                "SELECT language_preference, theme_preference FROM settings WHERE id = 1",
+                "SELECT language_preference, theme_preference, export_template
+                 FROM settings WHERE id = 1",
                 [],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
             )
             .ok();
-        if let Some((language, theme)) = settings {
+        if let Some((language, theme, template)) = settings {
             if let Ok(restored) = Connection::open(&temporary_path) {
+                let _ = ensure_settings_export_template_column(&restored);
                 let _ = restored.execute(
-                    "UPDATE settings SET language_preference = ?1, theme_preference = ?2 WHERE id = 1",
-                    params![language, theme],
+                    "UPDATE settings
+                     SET language_preference = ?1, theme_preference = ?2, export_template = ?3
+                     WHERE id = 1",
+                    params![language, theme, template],
                 );
             }
         }
@@ -98,6 +112,7 @@ fn restore_library_backup_file(
 pub struct Settings {
     pub language_preference: LanguagePreference,
     pub theme_preference: ThemePreference,
+    pub export_template: ExportTemplate,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -156,6 +171,75 @@ impl ThemePreference {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ExportTemplate {
+    #[serde(rename = "cookbook")]
+    Cookbook,
+    #[serde(rename = "kitchen_sheet")]
+    KitchenSheet,
+}
+
+impl ExportTemplate {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cookbook => "cookbook",
+            Self::KitchenSheet => "kitchen_sheet",
+        }
+    }
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        match value {
+            "cookbook" => Ok(Self::Cookbook),
+            "kitchen_sheet" => Ok(Self::KitchenSheet),
+            _ => Err(format!("Unsupported export template: {value}")),
+        }
+    }
+}
+
+impl Default for ExportTemplate {
+    fn default() -> Self {
+        Self::Cookbook
+    }
+}
+
+fn ensure_settings_export_template_column(connection: &Connection) -> Result<(), String> {
+    let table_exists: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if table_exists == 0 {
+        return Ok(());
+    }
+
+    let mut statement = connection
+        .prepare("PRAGMA table_info(settings)")
+        .map_err(|error| error.to_string())?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| error.to_string())?;
+    let mut has_export_template = false;
+    for column in columns {
+        if column.map_err(|error| error.to_string())? == "export_template" {
+            has_export_template = true;
+        }
+    }
+    if has_export_template {
+        return Ok(());
+    }
+
+    connection
+        .execute(
+            "ALTER TABLE settings ADD COLUMN export_template TEXT NOT NULL DEFAULT 'cookbook'
+                 CHECK (export_template IN ('cookbook', 'kitchen_sheet'))",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub struct SettingsStore {
     database_path: PathBuf,
 }
@@ -181,27 +265,32 @@ impl SettingsStore {
                     language_preference TEXT NOT NULL DEFAULT 'system'
                         CHECK (language_preference IN ('system', 'en', 'fr')),
                     theme_preference TEXT NOT NULL DEFAULT 'system'
-                        CHECK (theme_preference IN ('system', 'light', 'dark'))
+                        CHECK (theme_preference IN ('system', 'light', 'dark')),
+                    export_template TEXT NOT NULL DEFAULT 'cookbook'
+                        CHECK (export_template IN ('cookbook', 'kitchen_sheet'))
                 );
                 INSERT OR IGNORE INTO settings (id) VALUES (1);
                 ",
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        ensure_settings_export_template_column(&connection)
     }
 
     pub fn load(&self) -> Result<Settings, String> {
         let connection = self.connection()?;
-        let (language, theme): (String, String) = connection
+        let (language, theme, template): (String, String, String) = connection
             .query_row(
-                "SELECT language_preference, theme_preference FROM settings WHERE id = 1",
+                "SELECT language_preference, theme_preference, export_template
+                 FROM settings WHERE id = 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|error| error.to_string())?;
 
         Ok(Settings {
             language_preference: LanguagePreference::from_str(&language)?,
             theme_preference: ThemePreference::from_str(&theme)?,
+            export_template: ExportTemplate::from_str(&template)?,
         })
     }
 
@@ -209,10 +298,13 @@ impl SettingsStore {
         let connection = self.connection()?;
         connection
             .execute(
-                "UPDATE settings SET language_preference = ?1, theme_preference = ?2 WHERE id = 1",
+                "UPDATE settings
+                 SET language_preference = ?1, theme_preference = ?2, export_template = ?3
+                 WHERE id = 1",
                 params![
                     settings.language_preference.as_str(),
-                    settings.theme_preference.as_str()
+                    settings.theme_preference.as_str(),
+                    settings.export_template.as_str()
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -2054,11 +2146,13 @@ fn load_settings(store: State<'_, SettingsStore>) -> Result<Settings, String> {
 fn save_settings(
     language_preference: LanguagePreference,
     theme_preference: ThemePreference,
+    export_template: ExportTemplate,
     store: State<'_, SettingsStore>,
 ) -> Result<Settings, String> {
     let settings = Settings {
         language_preference,
         theme_preference,
+        export_template,
     };
     store.save(settings)?;
     Ok(settings)
@@ -2267,30 +2361,15 @@ fn export_recipe_pdf(
     language: String,
     output_path: String,
     store: State<'_, RecipeStore>,
+    settings: State<'_, SettingsStore>,
 ) -> Result<(), String> {
+    let template = settings.load()?.export_template;
     let connection = store.connection().map_err(|error| error.to_string())?;
 
-    export_recipe_pdf_to_connection(&connection, recipe_id, &language, &output_path)
+    export_recipe_pdf_to_connection(&connection, recipe_id, &language, &output_path, template)
 }
 
-fn export_recipe_pdf_to_connection(
-    connection: &Connection,
-    recipe_id: i64,
-    language: &str,
-    output_path: &str,
-) -> Result<(), String> {
-    let (title, description, recipe_yield): (String, Option<String>, Option<i64>) = connection
-        .query_row(
-            "SELECT title, description, recipe_yield FROM recipes WHERE id = ?1",
-            [recipe_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|error| error.to_string())?;
-    let yield_count = recipe_yield.ok_or("This Recipe is incomplete.")?;
-    let lines = RecipeStore::load_ingredient_lines(connection, recipe_id)?;
-    if yield_count <= 0 || lines.is_empty() {
-        return Err("This Recipe is incomplete.".into());
-    }
+fn load_recipe_steps(connection: &Connection, recipe_id: i64) -> Result<Vec<String>, String> {
     let mut steps = Vec::new();
     let mut statement = connection
         .prepare("SELECT text FROM recipe_steps WHERE recipe_id = ?1 ORDER BY position")
@@ -2301,6 +2380,154 @@ fn export_recipe_pdf_to_connection(
     {
         steps.push(row.map_err(|error| error.to_string())?);
     }
+    Ok(steps)
+}
+
+fn load_recipe_tags(connection: &Connection, recipe_id: i64) -> Result<Vec<String>, String> {
+    let mut tags = Vec::new();
+    let mut statement = connection
+        .prepare("SELECT text FROM recipe_tags WHERE recipe_id = ?1 ORDER BY position")
+        .map_err(|error| error.to_string())?;
+    for row in statement
+        .query_map([recipe_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?
+    {
+        tags.push(row.map_err(|error| error.to_string())?);
+    }
+    Ok(tags)
+}
+
+fn base_recipe_ingredient(line: &RecipeIngredientLine, language: &str) -> pdf::PdfIngredient {
+    if let Some(qualitative) = &line.qualitative_amount {
+        return pdf::PdfIngredient {
+            name: line.ingredient.name.clone(),
+            quantity: None,
+            unit: None,
+            qualitative: Some(qualitative.clone()),
+        };
+    }
+    let quantity = line
+        .quantity
+        .as_ref()
+        .map(|value| pdf_decimal(value, language));
+    let unit = line.quantity.as_ref().and_then(|value| {
+        line.unit
+            .as_ref()
+            .map(|unit| pdf_unit_label(unit, language, value))
+    });
+    pdf::PdfIngredient {
+        name: line.ingredient.name.clone(),
+        quantity,
+        unit,
+        qualitative: None,
+    }
+}
+
+fn scaled_recipe_ingredient(
+    line: &RecipeIngredientLine,
+    recipe_yield: i64,
+    guest_count: i64,
+    language: &str,
+) -> Result<pdf::PdfIngredient, String> {
+    if let Some(qualitative) = &line.qualitative_amount {
+        return Ok(pdf::PdfIngredient {
+            name: line.ingredient.name.clone(),
+            quantity: None,
+            unit: None,
+            qualitative: Some(qualitative.clone()),
+        });
+    }
+    let (quantity, unit) = if let Some(value) = &line.quantity {
+        let scaled = scale_quantity_for_display(value, recipe_yield, guest_count)?;
+        let quantity = pdf_decimal(&scaled, language);
+        let unit = line
+            .unit
+            .as_ref()
+            .map(|unit| pdf_unit_label(unit, language, &scaled));
+        (Some(quantity), unit)
+    } else {
+        (None, None)
+    };
+    Ok(pdf::PdfIngredient {
+        name: line.ingredient.name.clone(),
+        quantity,
+        unit,
+        qualitative: None,
+    })
+}
+
+fn shopping_ingredients(
+    numeric_lines: &[ShoppingLine],
+    qualitative_lines: &[ShoppingLine],
+    language: &str,
+) -> Result<Vec<pdf::PdfIngredient>, String> {
+    let mut ingredients = Vec::new();
+    for line in numeric_lines {
+        let raw_amount = line
+            .display_quantity
+            .as_deref()
+            .ok_or("Numeric shopping totals require a quantity.")?;
+        ingredients.push(pdf::PdfIngredient {
+            name: line.ingredient.name.clone(),
+            quantity: Some(pdf_decimal(raw_amount, language)),
+            unit: line
+                .unit
+                .as_ref()
+                .map(|unit| pdf_unit_label(unit, language, raw_amount)),
+            qualitative: None,
+        });
+    }
+    for line in qualitative_lines {
+        ingredients.push(pdf::PdfIngredient {
+            name: line.ingredient.name.clone(),
+            quantity: None,
+            unit: None,
+            qualitative: Some(
+                line.qualitative_amount
+                    .clone()
+                    .ok_or("Qualitative shopping totals require an amount.")?,
+            ),
+        });
+    }
+    Ok(ingredients)
+}
+
+fn export_recipe_pdf_to_connection(
+    connection: &Connection,
+    recipe_id: i64,
+    language: &str,
+    output_path: &str,
+    template: ExportTemplate,
+) -> Result<(), String> {
+    let (title, description, recipe_yield, prep_minutes, cook_minutes): (
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    ) = connection
+        .query_row(
+            "SELECT title, description, recipe_yield, prep_time_minutes, cook_time_minutes
+             FROM recipes WHERE id = ?1",
+            [recipe_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let yield_count = recipe_yield.ok_or("This Recipe is incomplete.")?;
+    let lines = RecipeStore::load_ingredient_lines(connection, recipe_id)?;
+    if yield_count <= 0 || lines.is_empty() {
+        return Err("This Recipe is incomplete.".into());
+    }
+    let steps = load_recipe_steps(connection, recipe_id)?;
+    let tags = load_recipe_tags(connection, recipe_id)?;
 
     let french = language == "fr";
     let yield_label = if french { "Rendement" } else { "Yield" };
@@ -2315,46 +2542,28 @@ fn export_recipe_pdf_to_connection(
         "Preparation"
     };
     let servings_label = if french { "couverts" } else { "servings" };
-    let mut blocks = vec![PdfBlock::Title(title.clone())];
-    if let Some(description) = description {
-        blocks.push(PdfBlock::Subsection("Description".into()));
-        blocks.push(PdfBlock::Paragraph(description));
-    }
-    blocks.push(PdfBlock::Metadata(format!(
-        "{yield_label}: {yield_count} {servings_label}"
-    )));
-    blocks.push(PdfBlock::Section(ingredients_label.to_string()));
-    for line in &lines {
-        let amount = if let Some(qualitative) = &line.qualitative_amount {
-            qualitative.clone()
-        } else if let Some(quantity) = &line.quantity {
-            if let Some(unit) = &line.unit {
-                format!(
-                    "{} {}",
-                    pdf_decimal(quantity, language),
-                    pdf_unit_label(unit, language, quantity)
-                )
-            } else {
-                pdf_decimal(quantity, language)
-            }
-        } else {
-            String::new()
-        };
-        let text = if amount.is_empty() {
-            line.ingredient.name.clone()
-        } else {
-            format!("{}: {}", line.ingredient.name, amount)
-        };
-        blocks.push(PdfBlock::Bullet(text));
-    }
-    if !steps.is_empty() {
-        blocks.push(PdfBlock::Section(preparation_label.to_string()));
-        for (index, step) in steps.iter().enumerate() {
-            blocks.push(PdfBlock::Numbered(format!("{}. {}", index + 1, step)));
-        }
-    }
+    let document = pdf::RecipeDocument {
+        language: language.to_string(),
+        eyebrow: if french { "Recette" } else { "Recipe" }.to_string(),
+        title: title.clone(),
+        description,
+        quantity_label: yield_label.to_string(),
+        quantity_display: Some(yield_count.to_string()),
+        servings_word: servings_label.to_string(),
+        prep_display: prep_minutes.map(format_minutes),
+        cook_display: cook_minutes.map(format_minutes),
+        ingredients_heading: ingredients_label.to_string(),
+        preparation_heading: preparation_label.to_string(),
+        ingredients: lines
+            .iter()
+            .map(|line| base_recipe_ingredient(line, language))
+            .collect(),
+        steps,
+        tags,
+        footer_note: title,
+    };
 
-    write_pdf(&title, blocks, output_path)
+    pdf::write_recipe(&document, template, output_path)
 }
 
 #[tauri::command]
@@ -2363,17 +2572,21 @@ fn export_event_recipe_pdf(
     language: String,
     output_path: String,
     store: State<'_, RecipeStore>,
+    settings: State<'_, SettingsStore>,
 ) -> Result<(), String> {
+    let template = settings.load()?.export_template;
     let connection = store.connection().map_err(|error| error.to_string())?;
 
-    export_event_recipe_pdf_to_connection(&connection, entry_id, &language, &output_path)
+    export_event_recipe_pdf_to_connection(&connection, entry_id, &language, &output_path, template)
 }
 
+#[allow(clippy::type_complexity)]
 fn export_event_recipe_pdf_to_connection(
     connection: &Connection,
     entry_id: i64,
     language: &str,
     output_path: &str,
+    template: ExportTemplate,
 ) -> Result<(), String> {
     let (
         event_name,
@@ -2384,6 +2597,8 @@ fn export_event_recipe_pdf_to_connection(
         description,
         recipe_yield,
         guest_count,
+        prep_minutes,
+        cook_minutes,
     ): (
         String,
         String,
@@ -2393,12 +2608,15 @@ fn export_event_recipe_pdf_to_connection(
         Option<String>,
         Option<i64>,
         i64,
+        Option<i64>,
+        Option<i64>,
     ) = connection
         .query_row(
             "SELECT events.name, meal_services.name, courses.name, recipes.id, recipes.title,
                     recipes.description, recipes.recipe_yield,
                     COALESCE(event_recipe_entries.guest_count, courses.guest_count,
-                             meal_services.guest_count, events.guest_count)
+                             meal_services.guest_count, events.guest_count),
+                    recipes.prep_time_minutes, recipes.cook_time_minutes
              FROM event_recipe_entries
              JOIN courses ON courses.id = event_recipe_entries.course_id
              JOIN meal_services ON meal_services.id = courses.meal_service_id
@@ -2416,6 +2634,8 @@ fn export_event_recipe_pdf_to_connection(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
@@ -2429,16 +2649,8 @@ fn export_event_recipe_pdf_to_connection(
     if lines.is_empty() {
         return Err("This Recipe is incomplete.".into());
     }
-    let mut steps = Vec::new();
-    let mut statement = connection
-        .prepare("SELECT text FROM recipe_steps WHERE recipe_id = ?1 ORDER BY position")
-        .map_err(|error| error.to_string())?;
-    for row in statement
-        .query_map([recipe_id], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())?
-    {
-        steps.push(row.map_err(|error| error.to_string())?);
-    }
+    let steps = load_recipe_steps(connection, recipe_id)?;
+    let tags = load_recipe_tags(connection, recipe_id)?;
 
     let french = language == "fr";
     let guests_label = if french { "Couverts" } else { "Guests" };
@@ -2453,49 +2665,164 @@ fn export_event_recipe_pdf_to_connection(
     } else {
         "Preparation"
     };
-    let mut blocks = vec![
-        PdfBlock::Title(title.clone()),
-        PdfBlock::Metadata(event_name.to_string()),
-        PdfBlock::Subsection(service_name.to_string()),
-        PdfBlock::NestedHeading(course_name.to_string()),
-        PdfBlock::Metadata(format!("{guests_label}: {guest_count} {servings_label}")),
-    ];
-    if let Some(description) = description {
-        blocks.push(PdfBlock::Subsection("Description".into()));
-        blocks.push(PdfBlock::Paragraph(description));
-    }
-    blocks.push(PdfBlock::Section(ingredients_label.into()));
-    for line in &lines {
-        let amount = if let Some(qualitative) = &line.qualitative_amount {
-            qualitative.clone()
-        } else if let Some(quantity) = &line.quantity {
-            let scaled = scale_quantity_for_display(quantity, recipe_yield, guest_count)?;
-            if let Some(unit) = &line.unit {
-                format!(
-                    "{} {}",
-                    pdf_decimal(&scaled, language),
-                    pdf_unit_label(unit, language, &scaled)
-                )
-            } else {
-                pdf_decimal(&scaled, language)
-            }
-        } else {
-            String::new()
-        };
-        blocks.push(PdfBlock::Bullet(if amount.is_empty() {
-            line.ingredient.name.clone()
-        } else {
-            format!("{}: {}", line.ingredient.name, amount)
-        }));
-    }
-    if !steps.is_empty() {
-        blocks.push(PdfBlock::Section(preparation_label.into()));
-        for (index, step) in steps.iter().enumerate() {
-            blocks.push(PdfBlock::Numbered(format!("{}. {}", index + 1, step)));
-        }
-    }
+    let document = pdf::RecipeDocument {
+        language: language.to_string(),
+        eyebrow: format!("{event_name} · {service_name} · {course_name}"),
+        title: title.clone(),
+        description,
+        quantity_label: guests_label.to_string(),
+        quantity_display: Some(guest_count.to_string()),
+        servings_word: servings_label.to_string(),
+        prep_display: prep_minutes.map(format_minutes),
+        cook_display: cook_minutes.map(format_minutes),
+        ingredients_heading: ingredients_label.to_string(),
+        preparation_heading: preparation_label.to_string(),
+        ingredients: lines
+            .iter()
+            .map(|line| scaled_recipe_ingredient(line, recipe_yield, guest_count, language))
+            .collect::<Result<Vec<_>, _>>()?,
+        steps,
+        tags,
+        footer_note: title,
+    };
 
-    write_pdf(&title, blocks, output_path)
+    pdf::write_recipe(&document, template, output_path)
+}
+
+fn format_minutes(minutes: i64) -> String {
+    if minutes >= 60 {
+        let hours = minutes / 60;
+        let rest = minutes % 60;
+        if rest == 0 {
+            format!("{hours} h")
+        } else {
+            format!("{hours} h {rest:02} min")
+        }
+    } else {
+        format!("{minutes} min")
+    }
+}
+
+const MONTHS_EN: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const MONTHS_FR: [&str; 12] = [
+    "janvier",
+    "février",
+    "mars",
+    "avril",
+    "mai",
+    "juin",
+    "juillet",
+    "août",
+    "septembre",
+    "octobre",
+    "novembre",
+    "décembre",
+];
+const MONTHS_SHORT_EN: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const MONTHS_SHORT_FR: [&str; 12] = [
+    "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.",
+    "déc.",
+];
+const WEEKDAYS_SHORT_EN: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const WEEKDAYS_SHORT_FR: [&str; 7] = ["Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"];
+
+fn parse_date(value: &str) -> Option<(i32, u32, u32)> {
+    let date = value.split('T').next()?;
+    let mut parts = date.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+fn weekday_index(year: i32, month: u32, day: u32) -> usize {
+    let offsets = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let year = if month < 3 { year - 1 } else { year };
+    ((year + year / 4 - year / 100 + year / 400 + offsets[(month - 1) as usize] + day as i32)
+        .rem_euclid(7)) as usize
+}
+
+fn format_service_date(date: &str, language: &str) -> String {
+    let french = language == "fr";
+    let Some((year, month, day)) = parse_date(date) else {
+        return match date.split_once('T') {
+            Some((day, time)) => format!("{day} · {}", time.get(0..5).unwrap_or(time)),
+            None => date.to_string(),
+        };
+    };
+    let weekday = if french {
+        WEEKDAYS_SHORT_FR[weekday_index(year, month, day)]
+    } else {
+        WEEKDAYS_SHORT_EN[weekday_index(year, month, day)]
+    };
+    let month_name = if french {
+        MONTHS_SHORT_FR[(month - 1) as usize]
+    } else {
+        MONTHS_SHORT_EN[(month - 1) as usize]
+    };
+    let day_part = format!("{weekday} {day} {month_name}");
+    match date.split_once('T').and_then(|(_, time)| time.get(0..5)) {
+        Some(time) => format!("{day_part} · {time}"),
+        None => day_part,
+    }
+}
+
+fn format_date_range(range: &EventDateRange, language: &str) -> String {
+    let french = language == "fr";
+    let (Some((start_year, start_month, start_day)), Some((end_year, end_month, end_day))) =
+        (parse_date(&range.start), parse_date(&range.end))
+    else {
+        let start = range.start.split('T').next().unwrap_or(&range.start);
+        let end = range.end.split('T').next().unwrap_or(&range.end);
+        return if start == end {
+            start.to_string()
+        } else {
+            format!("{start} – {end}")
+        };
+    };
+    let months = if french { MONTHS_FR } else { MONTHS_EN };
+    if (start_year, start_month, start_day) == (end_year, end_month, end_day) {
+        return format!(
+            "{start_day} {} {start_year}",
+            months[(start_month - 1) as usize]
+        );
+    }
+    if start_year == end_year && start_month == end_month {
+        return format!(
+            "{start_day}–{end_day} {} {start_year}",
+            months[(start_month - 1) as usize]
+        );
+    }
+    if start_year == end_year {
+        return format!(
+            "{start_day} {} – {end_day} {} {start_year}",
+            months[(start_month - 1) as usize],
+            months[(end_month - 1) as usize]
+        );
+    }
+    format!(
+        "{start_day} {} {start_year} – {end_day} {} {end_year}",
+        months[(start_month - 1) as usize],
+        months[(end_month - 1) as usize]
+    )
 }
 
 #[tauri::command]
@@ -2504,10 +2831,12 @@ fn export_event_pdf(
     language: String,
     output_path: String,
     store: State<'_, EventStore>,
+    settings: State<'_, SettingsStore>,
 ) -> Result<(), String> {
+    let template = settings.load()?.export_template;
     let connection = store.connection().map_err(|error| error.to_string())?;
 
-    export_event_pdf_to_connection(&connection, event_id, &language, &output_path)
+    export_event_pdf_to_connection(&connection, event_id, &language, &output_path, template)
 }
 
 fn export_event_pdf_to_connection(
@@ -2515,11 +2844,11 @@ fn export_event_pdf_to_connection(
     event_id: i64,
     language: &str,
     output_path: &str,
+    template: ExportTemplate,
 ) -> Result<(), String> {
     let event = EventStore::load(connection, event_id)?;
     let french = language == "fr";
-    let guests_label = if french { "Couverts" } else { "Guests" };
-    let servings_label = if french { "couverts" } else { "servings" };
+    let servings_label = if french { "couverts" } else { "guests" };
     let menu_label = if french { "Menu" } else { "Menu" };
     let no_services_label = if french {
         "Aucun service repas"
@@ -2547,288 +2876,74 @@ fn export_event_pdf_to_connection(
     } else {
         "Combined Event total"
     };
-    let mut blocks = vec![
-        PdfBlock::Title(event.name.clone()),
-        PdfBlock::Metadata(format!(
-            "{guests_label}: {} {servings_label}",
-            event.guest_count
-        )),
-        PdfBlock::Section(menu_label.into()),
-    ];
 
-    if event.meal_services.is_empty() {
-        blocks.push(PdfBlock::Paragraph(no_services_label.into()));
-    }
-    for service in &event.meal_services {
-        blocks.push(PdfBlock::Subsection(service.name.clone()));
-        if service.courses.is_empty() {
-            blocks.push(PdfBlock::Paragraph(no_entries_label.into()));
-        }
-        for course in &service.courses {
-            blocks.push(PdfBlock::NestedHeading(course.name.clone()));
-            if course.entries.is_empty() {
-                blocks.push(PdfBlock::Paragraph(no_entries_label.into()));
-            }
-            for entry in &course.entries {
-                blocks.push(PdfBlock::Bullet(entry.recipe_title.clone()));
-            }
-        }
-    }
-
-    blocks.push(PdfBlock::Section(shopping_label.into()));
-    for service_total in &event.shopping_list.meal_services {
-        blocks.push(PdfBlock::Subsection(if french {
-            format!("{subtotal_label}: {}", service_total.name)
-        } else {
-            format!("{} {subtotal_label}", service_total.name)
-        }));
-        if !append_pdf_shopping_lines(
-            &mut blocks,
-            &service_total.numeric_lines,
-            &service_total.qualitative_lines,
-            language,
-        )? {
-            blocks.push(PdfBlock::Paragraph(no_ingredients_label.into()));
-        }
-    }
-    blocks.push(PdfBlock::Subsection(event_total_label.into()));
-    if !append_pdf_shopping_lines(
-        &mut blocks,
-        &event.shopping_list.event_total.numeric_lines,
-        &event.shopping_list.event_total.qualitative_lines,
-        language,
-    )? {
-        blocks.push(PdfBlock::Paragraph(no_ingredients_label.into()));
-    }
-
-    write_pdf(&event.name, blocks, output_path)
-}
-
-fn append_pdf_shopping_lines(
-    blocks: &mut Vec<PdfBlock>,
-    numeric_lines: &[ShoppingLine],
-    qualitative_lines: &[ShoppingLine],
-    language: &str,
-) -> Result<bool, String> {
-    for line in numeric_lines {
-        let raw_amount = line
-            .display_quantity
-            .as_deref()
-            .ok_or("Numeric shopping totals require a quantity.")?;
-        let amount = pdf_decimal(raw_amount, language);
-        let text = if let Some(unit) = &line.unit {
-            format!(
-                "{}: {} {}",
-                line.ingredient.name,
-                amount,
-                pdf_unit_label(unit, language, raw_amount)
-            )
-        } else {
-            format!("{}: {}", line.ingredient.name, amount)
-        };
-        blocks.push(PdfBlock::Bullet(text));
-    }
-    for line in qualitative_lines {
-        blocks.push(PdfBlock::Bullet(format!(
-            "{}: {}",
-            line.ingredient.name,
-            line.qualitative_amount
+    let services = event
+        .meal_services
+        .iter()
+        .map(|service| pdf::EventServiceDocument {
+            name: service.name.clone(),
+            date: service
+                .date_time
                 .as_deref()
-                .ok_or("Qualitative shopping totals require an amount.")?
-        )));
-    }
-    Ok(!numeric_lines.is_empty() || !qualitative_lines.is_empty())
-}
+                .map(|date| format_service_date(date, language)),
+            guests: service.effective_guest_count,
+            courses: service
+                .courses
+                .iter()
+                .map(|course| pdf::EventCourseDocument {
+                    name: course.name.clone(),
+                    recipes: course
+                        .entries
+                        .iter()
+                        .map(|entry| entry.recipe_title.clone())
+                        .collect(),
+                })
+                .collect(),
+        })
+        .collect();
 
-enum PdfBlock {
-    Title(String),
-    Metadata(String),
-    Section(String),
-    Subsection(String),
-    NestedHeading(String),
-    Paragraph(String),
-    Bullet(String),
-    Numbered(String),
-}
+    let mut shopping_groups = Vec::new();
+    for service_total in &event.shopping_list.meal_services {
+        shopping_groups.push(pdf::ShoppingGroupDocument {
+            label: format!("{subtotal_label} · {}", service_total.name),
+            ingredients: shopping_ingredients(
+                &service_total.numeric_lines,
+                &service_total.qualitative_lines,
+                language,
+            )?,
+            is_total: false,
+        });
+    }
+    shopping_groups.push(pdf::ShoppingGroupDocument {
+        label: event_total_label.to_string(),
+        ingredients: shopping_ingredients(
+            &event.shopping_list.event_total.numeric_lines,
+            &event.shopping_list.event_total.qualitative_lines,
+            language,
+        )?,
+        is_total: true,
+    });
 
-#[derive(Clone, Copy)]
-struct PdfTextStyle {
-    font_size: f32,
-    line_height_mm: f32,
-    gap_before_mm: f32,
-    left_margin_mm: f32,
-    max_chars: usize,
-}
+    let document = pdf::EventDocument {
+        language: language.to_string(),
+        name: event.name.clone(),
+        guest_count: event.guest_count,
+        servings_word: servings_label.to_string(),
+        menu_label: menu_label.to_string(),
+        shopping_label: shopping_label.to_string(),
+        no_services_label: no_services_label.to_string(),
+        no_entries_label: no_entries_label.to_string(),
+        no_ingredients_label: no_ingredients_label.to_string(),
+        date_range: event
+            .date_range
+            .as_ref()
+            .map(|range| format_date_range(range, language)),
+        services,
+        shopping_groups,
+        footer_note: event.name,
+    };
 
-fn write_pdf(title: &str, blocks: Vec<PdfBlock>, output_path: &str) -> Result<(), String> {
-    const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
-    let font = ParsedFont::from_bytes(FONT_BYTES, 0, &mut Vec::new())
-        .ok_or("The PDF font could not be loaded.")?;
-    let mut document = PdfDocument::new(title);
-    let font_id = document.add_font(&font);
-
-    let mut pages = Vec::new();
-    let mut operations = Vec::new();
-    let mut y = 278.0;
-    for block in blocks {
-        let (text, style, prefix) = match block {
-            PdfBlock::Title(text) => (
-                text,
-                PdfTextStyle {
-                    font_size: 24.0,
-                    line_height_mm: 11.0,
-                    gap_before_mm: 0.0,
-                    left_margin_mm: 15.0,
-                    max_chars: 38,
-                },
-                "",
-            ),
-            PdfBlock::Metadata(text) => (
-                text,
-                PdfTextStyle {
-                    font_size: 9.0,
-                    line_height_mm: 4.5,
-                    gap_before_mm: 1.0,
-                    left_margin_mm: 15.0,
-                    max_chars: 92,
-                },
-                "",
-            ),
-            PdfBlock::Section(text) => (
-                text,
-                PdfTextStyle {
-                    font_size: 16.0,
-                    line_height_mm: 8.0,
-                    gap_before_mm: 10.0,
-                    left_margin_mm: 15.0,
-                    max_chars: 62,
-                },
-                "",
-            ),
-            PdfBlock::Subsection(text) => (
-                text,
-                PdfTextStyle {
-                    font_size: 12.0,
-                    line_height_mm: 6.0,
-                    gap_before_mm: 7.0,
-                    left_margin_mm: 15.0,
-                    max_chars: 82,
-                },
-                "",
-            ),
-            PdfBlock::NestedHeading(text) => (
-                text,
-                PdfTextStyle {
-                    font_size: 11.0,
-                    line_height_mm: 5.5,
-                    gap_before_mm: 4.0,
-                    left_margin_mm: 20.0,
-                    max_chars: 84,
-                },
-                "",
-            ),
-            PdfBlock::Paragraph(text) => (
-                text,
-                PdfTextStyle {
-                    font_size: 10.0,
-                    line_height_mm: 5.0,
-                    gap_before_mm: 2.0,
-                    left_margin_mm: 15.0,
-                    max_chars: 88,
-                },
-                "",
-            ),
-            PdfBlock::Bullet(text) => (
-                text,
-                PdfTextStyle {
-                    font_size: 10.0,
-                    line_height_mm: 5.0,
-                    gap_before_mm: 1.0,
-                    left_margin_mm: 20.0,
-                    max_chars: 84,
-                },
-                "• ",
-            ),
-            PdfBlock::Numbered(text) => (
-                text,
-                PdfTextStyle {
-                    font_size: 10.0,
-                    line_height_mm: 5.0,
-                    gap_before_mm: 2.0,
-                    left_margin_mm: 20.0,
-                    max_chars: 84,
-                },
-                "",
-            ),
-        };
-        let wrapped_lines = wrap_pdf_text(&text, style.max_chars);
-        y -= style.gap_before_mm;
-        for (index, line) in wrapped_lines.iter().enumerate() {
-            if y < 18.0 {
-                pages.push(PdfPage::new(Mm(210.0), Mm(297.0), operations));
-                operations = Vec::new();
-                y = 278.0;
-            }
-            operations.push(Op::StartTextSection);
-            operations.push(Op::SetFont {
-                font: PdfFontHandle::External(font_id.clone()),
-                size: Pt(style.font_size),
-            });
-            operations.push(Op::SetTextCursor {
-                pos: Point::new(Mm(style.left_margin_mm), Mm(y)),
-            });
-            operations.push(Op::ShowText {
-                items: vec![TextItem::Text(format!(
-                    "{}{}",
-                    if index == 0 { prefix } else { "" },
-                    line
-                ))],
-            });
-            operations.push(Op::EndTextSection);
-            y -= style.line_height_mm;
-        }
-    }
-    if !operations.is_empty() || pages.is_empty() {
-        pages.push(PdfPage::new(Mm(210.0), Mm(297.0), operations));
-    }
-    let pdf_bytes = document
-        .with_pages(pages)
-        .save(&PdfSaveOptions::default(), &mut Vec::new());
-    std::fs::write(output_path, pdf_bytes).map_err(|error| error.to_string())
-}
-
-fn wrap_pdf_text(text: &str, max_chars: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        let word_chars = word.chars().collect::<Vec<_>>();
-        if word_chars.len() > max_chars {
-            if !line.is_empty() {
-                lines.push(std::mem::take(&mut line));
-            }
-            lines.extend(
-                word_chars
-                    .chunks(max_chars)
-                    .map(|chunk| chunk.iter().collect()),
-            );
-            continue;
-        }
-        let next_length = line.chars().count() + usize::from(!line.is_empty()) + word_chars.len();
-        if !line.is_empty() && next_length > max_chars {
-            lines.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
+    pdf::write_event(&document, template, output_path)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3063,6 +3178,7 @@ mod tests {
             entry_id,
             "fr",
             output_path.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
         )
         .expect("export Event-scaled Recipe PDF");
 
@@ -3075,20 +3191,21 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Dîner d’été"));
-        assert!(text.contains("Ingrédients"));
-        assert!(text.contains("Préparation"));
-        assert!(text.contains("Dîner"));
-        assert!(text.contains("Plat"));
+        assert!(text.contains("DÎNER D’ÉTÉ"));
+        assert!(text.contains("INGRÉDIENTS"));
+        assert!(text.contains("PRÉPARATION"));
+        assert!(text.contains("DÎNER"));
+        assert!(text.contains("PLAT"));
         assert!(!text.contains("Événement:"));
         assert!(!text.contains("Service:"));
-        assert!(!text.contains("Cours:"));
-        assert!(text.contains("Couverts: 6 couverts"));
-        assert!(text.contains("Flour: 1,5 kg"));
-        assert!(text.contains("Salt: au goût"));
-        assert!(text.contains("• Flour: 1,5 kg"));
-        assert!(text.contains("1. Mixer la pâte"));
-        assert!(text.find("Flour:").unwrap() < text.find("Salt:").unwrap());
+        assert!(!text.contains("Plat:"));
+        assert!(text.contains("COUVERTS 6 COUVERTS"));
+        assert!(text.contains("Flour"));
+        assert!(text.contains("1,5 kg"));
+        assert!(text.contains("Salt"));
+        assert!(text.contains("au goût"));
+        assert!(text.contains("Mixer la pâte"));
+        assert!(text.find("Flour").unwrap() < text.find("Salt").unwrap());
         assert!(
             text.find("Mixer la pâte").unwrap() < text.find("Cuire pendant 30 minutes").unwrap()
         );
@@ -3191,6 +3308,7 @@ mod tests {
             event.id,
             "en",
             output_path.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
         )
         .expect("export Event planning PDF");
 
@@ -3205,21 +3323,21 @@ mod tests {
             .join("\n");
         assert!(text.contains("Spring dinner"));
         assert!(text.contains("Brunch"));
-        assert!(text.contains("First course"));
+        assert!(text.contains("FIRST COURSE"));
         assert!(text.contains("Bread"));
         assert!(text.contains("Dinner"));
-        assert!(text.contains("Main course"));
+        assert!(text.contains("MAIN COURSE"));
         assert!(!text.contains("Event:"));
         assert!(!text.contains("Meal service:"));
         assert!(!text.contains("Course:"));
-        assert!(text.contains("Brunch Subtotal"));
+        assert!(text.contains("SUBTOTAL · BRUNCH"));
         assert!(text.contains("2 kg"));
-        assert!(text.contains("Dinner Subtotal"));
+        assert!(text.contains("SUBTOTAL · DINNER"));
         assert!(text.contains("1.5 kg"));
-        assert!(text.contains("Combined Event total"));
+        assert!(text.contains("COMBINED EVENT TOTAL"));
         assert!(text.contains("3.5 kg"));
-        assert!(text.contains("• Bread"));
-        assert!(text.contains("• Flour: 2 kg"));
+        assert!(text.contains("Bread"));
+        assert!(text.contains("Flour"));
         assert!(text.find("Brunch").unwrap() < text.find("Dinner").unwrap());
         assert!(!text.contains("PRIVATE METHOD"));
     }
@@ -3262,6 +3380,7 @@ mod tests {
             event.id,
             "fr",
             output_path.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
         )
         .expect("export incomplete Event");
 
@@ -3275,16 +3394,16 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Goûter"));
-        assert!(text.contains("Couverts: 4 couverts"));
+        assert!(text.contains("4 COUVERTS"));
         assert!(text.contains("Collation"));
-        assert!(text.contains("Dessert"));
+        assert!(text.contains("DESSERT"));
         assert!(!text.contains("Événement:"));
         assert!(!text.contains("Service: Collation"));
-        assert!(!text.contains("Cours: Dessert"));
+        assert!(!text.contains("Plat: Dessert"));
         assert!(text.contains("Aucune recette prévue"));
-        assert!(text.contains("Sous-total: Collation"));
+        assert!(text.contains("SOUS-TOTAL · COLLATION"));
         assert!(text.contains("Aucun ingrédient nécessaire"));
-        assert!(text.contains("Total combiné de l’événement"));
+        assert!(text.contains("TOTAL COMBINÉ DE L’ÉVÉNEMENT"));
     }
 
     #[test]
@@ -3335,6 +3454,7 @@ mod tests {
             recipe.id,
             "fr",
             output_path.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
         )
         .expect("export PDF");
 
@@ -3348,17 +3468,217 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(pdf_text.contains("Ingr"));
+        assert!(pdf_text.contains("INGRÉDIENTS"));
         assert!(pdf_text.contains("Pain français"));
         assert!(pdf_text.contains("Une miche quotidienne"));
-        assert!(pdf_text.contains("4 couverts"));
-        assert!(pdf_text.contains("• Flour: 500 g"));
-        assert!(pdf_text.contains("1. Mix ingredients"));
+        assert!(pdf_text.contains("4 COUVERTS"));
+        assert!(pdf_text.contains("Flour"));
+        assert!(pdf_text.contains("500 g"));
+        assert!(pdf_text.contains("Mix ingredients"));
         assert!(pdf_text.find("Flour").unwrap() < pdf_text.find("Salt").unwrap());
         assert!(
             pdf_text.find("Mix ingredients").unwrap()
                 < pdf_text.find("Bake for 30 minutes").unwrap()
         );
+    }
+
+    #[test]
+    fn exports_kitchen_sheet_recipe_pdf_with_table_and_numbered_method() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
+        let salt = recipe_store.create_ingredient("Salt").expect("create Salt");
+        let recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Kitchen bread".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: Some(15),
+                cook_time_minutes: Some(40),
+                steps: vec!["Mix ingredients".into(), "Bake for 30 minutes".into()],
+                tags: vec!["Bread".into()],
+                ingredient_lines: vec![
+                    RecipeIngredientLineInput {
+                        ingredient_id: flour.id,
+                        quantity: Some("500".into()),
+                        qualitative_amount: None,
+                        unit: Some(IngredientUnit {
+                            kind: IngredientUnitKind::Mass,
+                            value: "g".into(),
+                        }),
+                    },
+                    RecipeIngredientLineInput {
+                        ingredient_id: salt.id,
+                        quantity: None,
+                        qualitative_amount: Some("to taste".into()),
+                        unit: None,
+                    },
+                ],
+            })
+            .expect("save complete Recipe");
+
+        let output_path = temporary_directory.path().join("kitchen-recipe.pdf");
+        let connection = recipe_store.connection().expect("open test database");
+        export_recipe_pdf_to_connection(
+            &connection,
+            recipe.id,
+            "en",
+            output_path.to_string_lossy().as_ref(),
+            ExportTemplate::KitchenSheet,
+        )
+        .expect("export Kitchen sheet Recipe PDF");
+
+        let pdf = std::fs::read(output_path).expect("read PDF");
+        let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
+            .expect("parse exported PDF");
+        let text = parsed
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Kitchen bread"));
+        assert!(text.contains("INGREDIENTS"));
+        assert!(text.contains("PREPARATION"));
+        assert!(text.contains("Flour"));
+        assert!(text.contains("500"));
+        assert!(text.contains("g"));
+        assert!(text.contains("Salt"));
+        assert!(text.contains("to taste"));
+        assert!(text.contains("Mix ingredients"));
+        assert!(text.contains("Bake for 30 minutes"));
+        assert!(text.contains("Tags"));
+        assert!(text.contains("Bread"));
+        assert!(!text.contains("• Flour: 500 g"));
+    }
+
+    #[test]
+    fn formats_event_dates_and_durations_for_the_prototype_layouts() {
+        assert_eq!(
+            format_date_range(
+                &EventDateRange {
+                    start: "2026-10-12T19:30:00".into(),
+                    end: "2026-10-13T12:30:00".into(),
+                },
+                "en"
+            ),
+            "12–13 October 2026"
+        );
+        assert_eq!(
+            format_date_range(
+                &EventDateRange {
+                    start: "2026-10-12T19:30:00".into(),
+                    end: "2026-10-12T23:00:00".into(),
+                },
+                "fr"
+            ),
+            "12 octobre 2026"
+        );
+        assert_eq!(
+            format_service_date("2026-10-12T19:30:00", "en"),
+            "Mon 12 Oct · 19:30"
+        );
+        assert_eq!(format_minutes(25), "25 min");
+        assert_eq!(format_minutes(195), "3 h 15 min");
+        assert_eq!(format_minutes(180), "3 h");
+    }
+
+    #[test]
+    fn exports_kitchen_sheet_event_pdf_with_menu_and_shopping_tables() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
+        let recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Bread".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![RecipeIngredientLineInput {
+                    ingredient_id: flour.id,
+                    quantity: Some("1".into()),
+                    qualitative_amount: None,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::Mass,
+                        value: "kg".into(),
+                    }),
+                }],
+            })
+            .expect("save complete Recipe");
+
+        let event = event_store
+            .save(EventInput {
+                id: None,
+                name: "Spring dinner".into(),
+                guest_count: 8,
+                meal_services: vec![MealServiceInput {
+                    id: None,
+                    name: "Brunch".into(),
+                    date_time: None,
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "First course".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![EventRecipeEntryInput {
+                            id: None,
+                            recipe_id: recipe.id,
+                            guest_count: None,
+                            position: 0,
+                        }],
+                    }],
+                }],
+            })
+            .expect("save Event");
+
+        let output_path = temporary_directory.path().join("kitchen-event.pdf");
+        let connection = recipe_store.connection().expect("open test database");
+        export_event_pdf_to_connection(
+            &connection,
+            event.id,
+            "en",
+            output_path.to_string_lossy().as_ref(),
+            ExportTemplate::KitchenSheet,
+        )
+        .expect("export Kitchen sheet Event PDF");
+
+        let pdf = std::fs::read(output_path).expect("read PDF");
+        let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
+            .expect("parse exported PDF");
+        let text = parsed
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Spring dinner"));
+        assert!(text.contains("Brunch"));
+        assert!(text.contains("First course"));
+        assert!(text.contains("Bread"));
+        assert!(text.contains("SUBTOTAL · BRUNCH"));
+        assert!(text.contains("Flour"));
+        assert!(text.contains("2"));
+        assert!(text.contains("kg"));
+        assert!(text.contains("COMBINED EVENT TOTAL"));
     }
 
     #[test]
@@ -3851,6 +4171,7 @@ mod tests {
             .save(Settings {
                 language_preference: LanguagePreference::French,
                 theme_preference: ThemePreference::Dark,
+                export_template: ExportTemplate::KitchenSheet,
             })
             .expect("save settings");
 
@@ -3860,7 +4181,37 @@ mod tests {
             Settings {
                 language_preference: LanguagePreference::French,
                 theme_preference: ThemePreference::Dark,
+                export_template: ExportTemplate::KitchenSheet,
             }
+        );
+    }
+
+    #[test]
+    fn adds_the_export_template_column_to_an_existing_settings_database() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let connection = Connection::open(&database_path).expect("open settings database");
+        connection
+            .execute_batch(
+                "CREATE TABLE settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    language_preference TEXT NOT NULL DEFAULT 'system',
+                    theme_preference TEXT NOT NULL DEFAULT 'system'
+                );
+                INSERT INTO settings (id) VALUES (1);",
+            )
+            .expect("create legacy settings table");
+        drop(connection);
+
+        let store = SettingsStore::new(&database_path);
+        store.initialize().expect("migrate settings");
+
+        assert_eq!(
+            store
+                .load()
+                .expect("load migrated settings")
+                .export_template,
+            ExportTemplate::Cookbook
         );
     }
 
