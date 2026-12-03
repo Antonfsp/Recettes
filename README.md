@@ -18,13 +18,13 @@ for later.
 
 ## Install Linux Mint
 
-Download `Recettes_0.4.0_amd64.deb` from the latest GitHub Release. Open the
+Download `Recettes_0.5.0_amd64.deb` from the latest GitHub Release. Open the
 download in Software Install or double-click it, then choose **Install**.
 Updates are manual: download and install a newer release when one is published.
 
 ## Install Windows
 
-Download `Recettes_0.4.0_x64-setup.exe` from the latest GitHub Release and run
+Download `Recettes_0.5.0_x64-setup.exe` from the latest GitHub Release and run
 it. The installer is not code-signed, so Windows SmartScreen may ask you to
 confirm before it runs. Updates are manual: download and install a newer release
 when one is published.
