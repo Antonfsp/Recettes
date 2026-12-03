@@ -51,6 +51,31 @@ npm --prefix app test
 npm --prefix app run build
 ```
 
+## Releasing
+
+Releases are built by GitHub Actions for Linux (`.deb`) and Windows (`.exe`)
+whenever a `v*` tag is pushed. To publish a release:
+
+1. Bump the version in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and
+   `app/package.json`, then refresh the lockfiles with
+   `cargo update -p recettes --manifest-path src-tauri/Cargo.toml` and
+   `npm --prefix app install`.
+2. Update the versioned installer filenames in the install sections above.
+3. Commit, tag, and push:
+
+   ```sh
+   git commit -am "Prepare 0.5.0 release"
+   git push origin main
+   git tag v0.5.0
+   git push origin v0.5.0
+   ```
+
+4. The `Release` workflow builds both platforms, uploads the installers to a
+   draft release, and publishes it once both builds succeed.
+
+To rebuild an existing release, run **Actions → Release → Run workflow** and
+enter its tag.
+
 ## Project documents
 
 - [Product specification](SPEC.md) — requirements, product decisions, and test
