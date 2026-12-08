@@ -12,6 +12,10 @@ _Avoid_: dish, entry (when referring to the reusable library item)
 A Recipe that does not yet have both a positive whole-number yield and at least one ingredient line, so it is not yet eligible for an Event.
 _Avoid_: draft (unless a distinct draft state is later introduced)
 
+**Recipe duplicate**:
+An independent Recipe created by copying another Recipe’s content under a new title; it shares Ingredient identities but has no ongoing link to the original.
+_Avoid_: variant, clone (unless a linked-variant model is introduced)
+
 **Recipe yield**:
 The positive whole number of servings represented by a recipe’s ingredient quantities.
 _Avoid_: portions (unless the recipe explicitly defines a serving)

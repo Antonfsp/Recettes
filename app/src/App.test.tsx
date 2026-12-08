@@ -1050,6 +1050,65 @@ describe('first-run experience', () => {
       )
     })
 
+    it('opens a prefilled unsaved form when duplicating a Recipe', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`
+        INSERT INTO recipes
+          (id, title, description, recipe_yield, prep_time_minutes, cook_time_minutes)
+          VALUES (1, 'Crusty bread', 'A long recipe description.', 4, 15, 35);
+        INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+        INSERT INTO recipe_ingredient_lines
+          (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+          VALUES (1, 0, 1, '500', 'mass', 'g');
+        INSERT INTO recipe_steps (recipe_id, position, text) VALUES (1, 0, 'Mix the dough');
+        INSERT INTO recipe_tags (recipe_id, position, text) VALUES (1, 0, 'baking');
+      `)
+
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+
+      const card = screen.getByRole('heading', { name: 'Crusty bread' }).closest('article')!
+      await user.click(within(card).getByRole('button', { name: 'Open recipe details: Crusty bread' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Crusty bread' })
+      await user.click(within(dialog).getByRole('button', { name: 'Duplicate recipe' }))
+
+      expect(screen.getByRole('textbox', { name: 'Title' })).toHaveValue('Crusty bread (copy)')
+      expect(screen.getByRole('textbox', { name: 'Description' })).toHaveValue('A long recipe description.')
+      expect(screen.getByRole('spinbutton', { name: 'Yield (servings)' })).toHaveValue(4)
+      expect(screen.getByRole('spinbutton', { name: 'Preparation time (minutes)' })).toHaveValue(15)
+      expect(screen.getByRole('spinbutton', { name: 'Cooking time (minutes)' })).toHaveValue(35)
+      expect(screen.getByRole('textbox', { name: 'Preparation steps (one per line)' }))
+        .toHaveValue('Mix the dough')
+
+      await user.click(screen.getByRole('button', { name: 'Save recipe' }))
+
+      expect(await screen.findByRole('heading', { name: 'Crusty bread (copy)' })).toBeVisible()
+      expect(screen.getByRole('heading', { name: 'Crusty bread' })).toBeVisible()
+      expect(invoke).toHaveBeenLastCalledWith(
+        'save_recipe',
+        expect.objectContaining({
+          recipe: expect.objectContaining({
+            id: null,
+            title: 'Crusty bread (copy)',
+            description: 'A long recipe description.',
+            yield: 4,
+            prepTimeMinutes: 15,
+            cookTimeMinutes: 35,
+            steps: ['Mix the dough'],
+            tags: ['baking'],
+            ingredientLines: [
+              expect.objectContaining({
+                ingredientId: 1,
+                quantity: '500',
+                unit: { kind: 'mass', value: 'g' },
+              }),
+            ],
+          }),
+        }),
+      )
+    })
+
     it('adds and reorders Ingredient lines, then marks the Recipe complete', async () => {
       Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
       const user = userEvent.setup()

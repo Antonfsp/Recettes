@@ -200,6 +200,8 @@ const copy = {
     saveError: 'Your settings could not be saved.',
     recipeEntryTitle: 'Add a recipe',
     editRecipe: 'Edit recipe',
+    duplicateRecipe: 'Duplicate recipe',
+    copySuffix: ' (copy)',
     title: 'Title',
     titleRequired: 'Enter a recipe title.',
     description: 'Description',
@@ -351,6 +353,8 @@ const copy = {
     saveError: 'Les paramètres n’ont pas pu être enregistrés.',
     recipeEntryTitle: 'Ajouter une recette',
     editRecipe: 'Modifier la recette',
+    duplicateRecipe: 'Dupliquer la recette',
+    copySuffix: ' (copie)',
     title: 'Titre',
     titleRequired: 'Saisissez un titre de recette.',
     description: 'Description',
@@ -674,12 +678,12 @@ function App() {
       )
   const ingredientSections = ingredientGroups(ingredients, ingredientSearch, language)
 
-  function openRecipeForm(recipe?: Recipe) {
+  function openRecipeForm(recipe?: Recipe, duplicate = false) {
     setRecipeError(null)
     setRecipeDraft(recipe
       ? {
-          id: recipe.id,
-          title: recipe.title,
+          id: duplicate ? null : recipe.id,
+          title: duplicate ? `${recipe.title}${text.copySuffix}` : recipe.title,
           description: recipe.description ?? '',
           yield: recipe.yield?.toString() ?? '',
           prepTimeMinutes: recipe.prepTimeMinutes?.toString() ?? '',
@@ -1115,6 +1119,7 @@ function App() {
                 onSearchChange={setRecipeSearch}
                 onAdd={() => openRecipeForm()}
                 onEdit={openRecipeForm}
+                onDuplicate={(recipe) => openRecipeForm(recipe, true)}
                 onArchive={archiveRecipe}
                 onExport={async (recipe) => {
                   setExportError(null)
@@ -2048,6 +2053,7 @@ function RecipeList({
   onSearchChange,
   onAdd,
   onEdit,
+  onDuplicate,
   onArchive,
   onExport,
 }: {
@@ -2058,6 +2064,7 @@ function RecipeList({
   onSearchChange: (value: string) => void
   onAdd: () => void
   onEdit: (recipe?: Recipe) => void
+  onDuplicate: (recipe: Recipe) => void
   onArchive: (id: number) => void
   onExport: (recipe: Recipe) => void
 }) {
@@ -2236,6 +2243,16 @@ function RecipeList({
               }}
             >
               {text.editRecipe}
+            </button>
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={() => {
+                closeDetails()
+                onDuplicate(selectedRecipe)
+              }}
+            >
+              {text.duplicateRecipe}
             </button>
             <button
               type="button"
