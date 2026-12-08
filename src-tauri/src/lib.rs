@@ -1616,6 +1616,7 @@ impl EventStore {
                                         quantity,
                                         recipe_yield,
                                         effective_guest_count,
+                                        line.unit.as_ref(),
                                     )?),
                                     None => None,
                                 };
@@ -1819,6 +1820,78 @@ fn format_exact_fraction(numerator: i128, denominator: i128) -> Result<String, S
     }
 }
 
+fn round_half_up_fraction(numerator: i128, denominator: i128) -> Result<i128, String> {
+    let rounded = numerator
+        .checked_mul(2)
+        .and_then(|value| value.checked_add(denominator))
+        .ok_or("Scaled ingredient quantity is too large.")?;
+    let doubled_denominator = denominator
+        .checked_mul(2)
+        .ok_or("Scaled ingredient quantity is too large.")?;
+    Ok(rounded / doubled_denominator)
+}
+
+fn rounded_mass_volume_base_above_threshold(
+    numerator: i128,
+    denominator: i128,
+) -> Result<Option<i128>, String> {
+    let threshold = denominator
+        .checked_mul(20)
+        .ok_or("Scaled ingredient quantity is too large.")?;
+    if numerator <= threshold {
+        return Ok(None);
+    }
+    let step_denominator = denominator
+        .checked_mul(10)
+        .ok_or("Scaled ingredient quantity is too large.")?;
+    let steps = round_half_up_fraction(numerator, step_denominator)?;
+    Ok(Some(
+        steps
+            .checked_mul(10)
+            .ok_or("Scaled ingredient quantity is too large.")?,
+    ))
+}
+
+fn rounded_count_half_units(numerator: i128, denominator: i128) -> Result<i128, String> {
+    let doubled = numerator
+        .checked_mul(2)
+        .ok_or("Scaled ingredient quantity is too large.")?;
+    let half_units = round_half_up_fraction(doubled, denominator)?;
+    Ok(if half_units == 0 && numerator != 0 {
+        1
+    } else {
+        half_units
+    })
+}
+
+fn format_half_units(half_units: i128) -> String {
+    let whole = half_units / 2;
+    if half_units % 2 == 0 {
+        whole.to_string()
+    } else {
+        format!("{whole}.5")
+    }
+}
+
+fn format_shopping_mass_volume(
+    numerator: i128,
+    denominator: i128,
+    small_unit: &str,
+    large_unit: &str,
+) -> Result<(String, String), String> {
+    match rounded_mass_volume_base_above_threshold(numerator, denominator)? {
+        Some(rounded_base) if rounded_base >= 1000 => Ok((
+            format_exact_fraction(rounded_base, 1000)?,
+            large_unit.into(),
+        )),
+        Some(rounded_base) => Ok((rounded_base.to_string(), small_unit.into())),
+        None => Ok((
+            format_exact_fraction(numerator, denominator)?,
+            small_unit.into(),
+        )),
+    }
+}
+
 fn build_shopping_list(
     connection: &Connection,
     meal_services: &[MealService],
@@ -1991,87 +2064,37 @@ fn shopping_total_from_fraction_strings(
 
     let mut numeric_lines = Vec::new();
     for accumulator in numeric {
-        let (display_quantity, unit) = match accumulator.unit.kind {
-            IngredientUnitKind::Mass => {
-                let mass_threshold = accumulator
-                    .denominator
-                    .checked_mul(1000)
-                    .ok_or("Scaled ingredient quantity is too large.")?;
-                if accumulator.numerator >= mass_threshold {
-                    let kg_denominator = accumulator
-                        .denominator
-                        .checked_mul(1000)
-                        .ok_or("Scaled ingredient quantity is too large.")?;
-                    (
-                        Some(format_exact_fraction(
-                            accumulator.numerator,
-                            kg_denominator,
-                        )?),
-                        Some(IngredientUnit {
-                            kind: accumulator.unit.kind,
-                            value: "kg".into(),
-                        }),
-                    )
-                } else {
-                    (
-                        Some(format_exact_fraction(
-                            accumulator.numerator,
-                            accumulator.denominator,
-                        )?),
-                        Some(IngredientUnit {
-                            kind: accumulator.unit.kind,
-                            value: "g".into(),
-                        }),
-                    )
-                }
-            }
-            IngredientUnitKind::Volume => {
-                let volume_threshold = accumulator
-                    .denominator
-                    .checked_mul(1000)
-                    .ok_or("Scaled ingredient quantity is too large.")?;
-                if accumulator.numerator >= volume_threshold {
-                    let litre_denominator = accumulator
-                        .denominator
-                        .checked_mul(1000)
-                        .ok_or("Scaled ingredient quantity is too large.")?;
-                    (
-                        Some(format_exact_fraction(
-                            accumulator.numerator,
-                            litre_denominator,
-                        )?),
-                        Some(IngredientUnit {
-                            kind: accumulator.unit.kind,
-                            value: "l".into(),
-                        }),
-                    )
-                } else {
-                    (
-                        Some(format_exact_fraction(
-                            accumulator.numerator,
-                            accumulator.denominator,
-                        )?),
-                        Some(IngredientUnit {
-                            kind: accumulator.unit.kind,
-                            value: "ml".into(),
-                        }),
-                    )
-                }
-            }
-            _ => (
-                Some(format_exact_fraction(
+        let kind = accumulator.unit.kind;
+        let (display_quantity, unit_value) = match kind {
+            IngredientUnitKind::Mass => format_shopping_mass_volume(
+                accumulator.numerator,
+                accumulator.denominator,
+                "g",
+                "kg",
+            )?,
+            IngredientUnitKind::Volume => format_shopping_mass_volume(
+                accumulator.numerator,
+                accumulator.denominator,
+                "ml",
+                "l",
+            )?,
+            IngredientUnitKind::BuiltInCount | IngredientUnitKind::CustomCount => (
+                format_half_units(rounded_count_half_units(
                     accumulator.numerator,
                     accumulator.denominator,
                 )?),
-                Some(accumulator.unit),
+                accumulator.unit.value.clone(),
             ),
         };
         numeric_lines.push(ShoppingLine {
             position: numeric_lines.len(),
             ingredient: accumulator.ingredient,
-            display_quantity,
+            display_quantity: Some(display_quantity),
             qualitative_amount: None,
-            unit,
+            unit: Some(IngredientUnit {
+                kind,
+                value: unit_value,
+            }),
         });
     }
     Ok(ShoppingTotal {
@@ -2084,48 +2107,30 @@ fn scale_quantity_for_display(
     quantity: &str,
     recipe_yield: i64,
     guest_count: i64,
+    unit: Option<&IngredientUnit>,
 ) -> Result<String, String> {
-    let (integer, fraction) = quantity.split_once('.').unwrap_or((quantity, ""));
-    let mut numerator: i128 = integer
-        .parse::<i128>()
-        .map_err(|_| "Ingredient quantity must be a decimal number.".to_string())?;
-    let mut denominator: i128 = 1;
-    for digit in fraction.chars() {
-        let digit = digit
-            .to_digit(10)
-            .ok_or("Ingredient quantity must be a decimal number.")?;
-        numerator = numerator
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(i128::from(digit)))
-            .ok_or("Scaled ingredient quantity is too large.")?;
-        denominator = denominator
-            .checked_mul(10)
-            .ok_or("Scaled ingredient quantity is too large.")?;
-    }
-
-    let numerator = numerator
-        .checked_mul(i128::from(guest_count))
-        .ok_or("Scaled ingredient quantity is too large.")?;
-    let denominator = denominator
-        .checked_mul(i128::from(recipe_yield))
-        .ok_or("Scaled ingredient quantity is too large.")?;
-    let doubled_denominator = denominator
-        .checked_mul(2)
-        .ok_or("Scaled ingredient quantity is too large.")?;
-    let rounded = numerator
-        .checked_mul(200)
-        .and_then(|value| value.checked_add(denominator))
-        .ok_or("Scaled ingredient quantity is too large.")?
-        / doubled_denominator;
-
-    let whole = rounded / 100;
-    let fraction = rounded % 100;
-    if fraction == 0 {
-        Ok(whole.to_string())
-    } else if fraction % 10 == 0 {
-        Ok(format!("{whole}.{}", fraction / 10))
-    } else {
-        Ok(format!("{whole}.{fraction:02}"))
+    let (numerator, denominator) = exact_scaled_fraction(quantity, recipe_yield, guest_count)?;
+    let Some(unit) = unit else {
+        return format_exact_fraction(numerator, denominator);
+    };
+    match unit.kind {
+        IngredientUnitKind::Mass | IngredientUnitKind::Volume => {
+            let factor: i128 = if matches!(unit.value.as_str(), "kg" | "l") {
+                1000
+            } else {
+                1
+            };
+            let base_numerator = numerator
+                .checked_mul(factor)
+                .ok_or("Scaled ingredient quantity is too large.")?;
+            match rounded_mass_volume_base_above_threshold(base_numerator, denominator)? {
+                Some(rounded_base) => format_exact_fraction(rounded_base, factor),
+                None => format_exact_fraction(numerator, denominator),
+            }
+        }
+        IngredientUnitKind::BuiltInCount | IngredientUnitKind::CustomCount => Ok(
+            format_half_units(rounded_count_half_units(numerator, denominator)?),
+        ),
     }
 }
 
@@ -2438,7 +2443,8 @@ fn scaled_recipe_ingredient(
         });
     }
     let (quantity, unit) = if let Some(value) = &line.quantity {
-        let scaled = scale_quantity_for_display(value, recipe_yield, guest_count)?;
+        let scaled =
+            scale_quantity_for_display(value, recipe_yield, guest_count, line.unit.as_ref())?;
         let quantity = pdf_decimal(&scaled, language);
         let unit = line
             .unit
@@ -2996,6 +3002,23 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn numeric_ingredient_line(
+        ingredient_id: i64,
+        quantity: &str,
+        kind: IngredientUnitKind,
+        value: &str,
+    ) -> RecipeIngredientLineInput {
+        RecipeIngredientLineInput {
+            ingredient_id,
+            quantity: Some(quantity.into()),
+            qualitative_amount: None,
+            unit: Some(IngredientUnit {
+                kind,
+                value: value.into(),
+            }),
+        }
+    }
 
     #[test]
     fn backs_up_and_restores_the_complete_local_library() {
@@ -3973,6 +3996,275 @@ mod tests {
 
         let reopened = EventStore::new(&database_path).list().expect("list Events");
         assert_eq!(reopened, vec![saved]);
+    }
+
+    #[test]
+    fn event_scaled_recipe_lines_round_quantities_for_readability() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
+        let water = recipe_store
+            .create_ingredient("Water")
+            .expect("create Water");
+        let salt = recipe_store.create_ingredient("Salt").expect("create Salt");
+        let sugar = recipe_store
+            .create_ingredient("Sugar")
+            .expect("create Sugar");
+        let oil = recipe_store.create_ingredient("Oil").expect("create Oil");
+        let eggs = recipe_store.create_ingredient("Eggs").expect("create Eggs");
+        let pinches = recipe_store
+            .create_ingredient("Pinch")
+            .expect("create Pinch");
+        let feathers = recipe_store
+            .create_ingredient("Feather")
+            .expect("create Feather");
+        let pepper = recipe_store
+            .create_ingredient("Pepper")
+            .expect("create Pepper");
+
+        let recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Scaled".into(),
+                description: None,
+                recipe_yield: Some(3),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![
+                    numeric_ingredient_line(flour.id, "125", IngredientUnitKind::Mass, "g"),
+                    numeric_ingredient_line(water.id, "700", IngredientUnitKind::Volume, "ml"),
+                    numeric_ingredient_line(salt.id, "30", IngredientUnitKind::Mass, "g"),
+                    numeric_ingredient_line(sugar.id, "0.228", IngredientUnitKind::Mass, "kg"),
+                    numeric_ingredient_line(oil.id, "0.76", IngredientUnitKind::Volume, "l"),
+                    numeric_ingredient_line(
+                        eggs.id,
+                        "20",
+                        IngredientUnitKind::BuiltInCount,
+                        "piece",
+                    ),
+                    numeric_ingredient_line(
+                        pinches.id,
+                        "4",
+                        IngredientUnitKind::CustomCount,
+                        "pinch",
+                    ),
+                    numeric_ingredient_line(
+                        feathers.id,
+                        "0.1",
+                        IngredientUnitKind::CustomCount,
+                        "feather",
+                    ),
+                    RecipeIngredientLineInput {
+                        ingredient_id: pepper.id,
+                        quantity: None,
+                        qualitative_amount: Some("to taste".into()),
+                        unit: None,
+                    },
+                ],
+            })
+            .expect("save Recipe with rounding cases");
+
+        let saved = event_store
+            .save(EventInput {
+                id: None,
+                name: "Rounding dinner".into(),
+                guest_count: 1,
+                meal_services: vec![MealServiceInput {
+                    id: None,
+                    name: "Dinner".into(),
+                    date_time: None,
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Main".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![EventRecipeEntryInput {
+                            id: None,
+                            recipe_id: recipe.id,
+                            guest_count: None,
+                            position: 0,
+                        }],
+                    }],
+                }],
+            })
+            .expect("save Event");
+
+        let lines = &saved.meal_services[0].courses[0].entries[0].ingredient_lines;
+        let displays = lines
+            .iter()
+            .map(|line| line.display_quantity.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            displays,
+            [
+                Some("40"),
+                Some("230"),
+                Some("10"),
+                Some("0.08"),
+                Some("0.25"),
+                Some("6.5"),
+                Some("1.5"),
+                Some("0.5"),
+                None,
+            ]
+        );
+        assert_eq!(lines[3].unit.as_ref().unwrap().value, "kg");
+        assert_eq!(lines[4].unit.as_ref().unwrap().value, "l");
+        assert_eq!(lines[8].qualitative_amount.as_deref(), Some("to taste"));
+    }
+
+    #[test]
+    fn event_shopping_list_rounds_subtotals_and_total_from_exact_values() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
+        let water = recipe_store
+            .create_ingredient("Water")
+            .expect("create Water");
+        let eggs = recipe_store.create_ingredient("Eggs").expect("create Eggs");
+        let pinches = recipe_store
+            .create_ingredient("Pinch")
+            .expect("create Pinch");
+        let feathers = recipe_store
+            .create_ingredient("Feather")
+            .expect("create Feather");
+        let pepper = recipe_store
+            .create_ingredient("Pepper")
+            .expect("create Pepper");
+
+        let recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Scaled".into(),
+                description: None,
+                recipe_yield: Some(3),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![
+                    numeric_ingredient_line(flour.id, "2988", IngredientUnitKind::Mass, "g"),
+                    numeric_ingredient_line(water.id, "1000", IngredientUnitKind::Volume, "ml"),
+                    numeric_ingredient_line(
+                        eggs.id,
+                        "14",
+                        IngredientUnitKind::BuiltInCount,
+                        "piece",
+                    ),
+                    numeric_ingredient_line(
+                        pinches.id,
+                        "2",
+                        IngredientUnitKind::CustomCount,
+                        "pinch",
+                    ),
+                    numeric_ingredient_line(
+                        feathers.id,
+                        "0.1",
+                        IngredientUnitKind::CustomCount,
+                        "feather",
+                    ),
+                    RecipeIngredientLineInput {
+                        ingredient_id: pepper.id,
+                        quantity: None,
+                        qualitative_amount: Some("to taste".into()),
+                        unit: None,
+                    },
+                ],
+            })
+            .expect("save Recipe with rounding cases");
+
+        let service = |position: usize, name: &str| MealServiceInput {
+            id: None,
+            name: name.into(),
+            date_time: None,
+            guest_count: None,
+            position,
+            courses: vec![CourseInput {
+                id: None,
+                name: "Main".into(),
+                guest_count: None,
+                position: 0,
+                entries: vec![EventRecipeEntryInput {
+                    id: None,
+                    recipe_id: recipe.id,
+                    guest_count: None,
+                    position: 0,
+                }],
+            }],
+        };
+
+        let saved = event_store
+            .save(EventInput {
+                id: None,
+                name: "Rounding dinner".into(),
+                guest_count: 1,
+                meal_services: vec![service(0, "Lunch"), service(1, "Dinner")],
+            })
+            .expect("save Event");
+
+        let subtotal = &saved.shopping_list.meal_services[0];
+        let subtotal_displays = subtotal
+            .numeric_lines
+            .iter()
+            .map(|line| {
+                (
+                    line.display_quantity.as_deref(),
+                    line.unit.as_ref().map(|unit| unit.value.as_str()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            subtotal_displays,
+            [
+                (Some("1"), Some("kg")),
+                (Some("330"), Some("ml")),
+                (Some("4.5"), Some("piece")),
+                (Some("0.5"), Some("pinch")),
+                (Some("0.5"), Some("feather")),
+            ]
+        );
+        assert_eq!(subtotal.qualitative_lines.len(), 1);
+
+        let total = &saved.shopping_list.event_total;
+        let total_displays = total
+            .numeric_lines
+            .iter()
+            .map(|line| {
+                (
+                    line.display_quantity.as_deref(),
+                    line.unit.as_ref().map(|unit| unit.value.as_str()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            total_displays,
+            [
+                (Some("1.99"), Some("kg")),
+                (Some("670"), Some("ml")),
+                (Some("9.5"), Some("piece")),
+                (Some("1.5"), Some("pinch")),
+                (Some("0.5"), Some("feather")),
+            ]
+        );
+        assert_eq!(total.qualitative_lines.len(), 2);
     }
 
     #[test]
