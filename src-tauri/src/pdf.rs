@@ -1957,31 +1957,31 @@ const SHEET_DENSITIES: [CardDensity; 4] = [
         row_gap: 1.3,
     },
     CardDensity {
-        title_pt: 10.5,
-        meta_pt: 7.0,
-        heading_pt: 7.0,
-        body_pt: 7.5,
+        title_pt: 10.6,
+        meta_pt: 7.1,
+        heading_pt: 7.1,
+        body_pt: 7.8,
         line_factor: 1.25,
         padding: 2.6,
         row_gap: 1.0,
     },
     CardDensity {
-        title_pt: 9.8,
-        meta_pt: 6.7,
-        heading_pt: 6.7,
-        body_pt: 7.0,
+        title_pt: 10.2,
+        meta_pt: 7.1,
+        heading_pt: 7.1,
+        body_pt: 7.6,
         line_factor: 1.2,
         padding: 2.2,
         row_gap: 0.8,
     },
     CardDensity {
-        title_pt: 9.2,
-        meta_pt: 6.5,
-        heading_pt: 6.5,
-        body_pt: 6.5,
-        line_factor: 1.15,
-        padding: 1.8,
-        row_gap: 0.6,
+        title_pt: 10.0,
+        meta_pt: 7.0,
+        heading_pt: 7.0,
+        body_pt: 7.4,
+        line_factor: 1.18,
+        padding: 2.0,
+        row_gap: 0.7,
     },
 ];
 
@@ -2097,25 +2097,6 @@ fn measure_card_height(
         }
     }
     height
-}
-
-fn fit_card_density(
-    canvas: &Canvas,
-    card: &RecipeSheetCard,
-    language: &str,
-    style: SheetStyle,
-    width: f32,
-    max_height: f32,
-    split_columns: bool,
-) -> Option<(CardDensity, f32)> {
-    for density in SHEET_DENSITIES {
-        let measured =
-            measure_card_height(canvas, card, language, style, width, density, split_columns);
-        if measured <= max_height {
-            return Some((density, measured));
-        }
-    }
-    None
 }
 
 fn draw_card_ingredients(
@@ -2361,52 +2342,71 @@ fn pack_column<'a>(
     split_columns: bool,
 ) -> Vec<PlannedCard<'a>> {
     let row_gap = 4.0;
-    let nominal_slot = (body_height - row_gap * target_count.saturating_sub(1) as f32)
-        / target_count.max(1) as f32;
-    let mut planned = Vec::new();
-    let mut y = body_top;
-    let bottom_limit = body_top - body_height;
-
-    for card in cards.iter().take(target_count) {
-        let remaining_height = y - bottom_limit;
-        if remaining_height <= 0.0 {
-            break;
-        }
-        let slot_height = nominal_slot.min(remaining_height);
-        let fitted = fit_card_density(
+    let max_level = SHEET_DENSITIES.len() - 1;
+    let need = |card: &RecipeSheetCard, level: usize| {
+        measure_card_height(
             canvas,
             card,
             language,
             style,
             width,
-            slot_height,
+            SHEET_DENSITIES[level],
             split_columns,
         )
-        .map(|(density, _)| (density, slot_height))
-        .or_else(|| {
-            fit_card_density(
-                canvas,
-                card,
-                language,
-                style,
-                width,
-                remaining_height,
-                split_columns,
-            )
-            .map(|(density, measured)| {
-                (density, measured.max(nominal_slot).min(remaining_height))
-            })
-        });
-        let Some((density, height)) = fitted else {
+    };
+
+    // Only place as many cards as fit in the column at the smallest density.
+    let mut placeable = 0;
+    let mut minimum_total = 0.0;
+    for card in cards.iter().take(target_count) {
+        let gap = if placeable == 0 { 0.0 } else { row_gap };
+        let card_minimum = need(card, max_level);
+        if minimum_total + gap + card_minimum > body_height {
+            break;
+        }
+        minimum_total += gap + card_minimum;
+        placeable += 1;
+    }
+    if placeable == 0 {
+        return Vec::new();
+    }
+
+    // Start every card at the largest density. Each card takes only the height
+    // it needs, so a short card leaves room for the others; a card is stepped
+    // down in size only when the whole column still cannot fit.
+    let mut levels = vec![0usize; placeable];
+    loop {
+        let total: f32 = (0..placeable)
+            .map(|index| need(&cards[index], levels[index]))
+            .sum::<f32>()
+            + row_gap * placeable.saturating_sub(1) as f32;
+        if total <= body_height {
+            break;
+        }
+        let reducible = (0..placeable)
+            .filter(|&index| levels[index] < max_level)
+            .max_by(|&left, &right| {
+                need(&cards[left], levels[left])
+                    .partial_cmp(&need(&cards[right], levels[right]))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let Some(index) = reducible else {
             break;
         };
+        levels[index] += 1;
+    }
+
+    let mut planned = Vec::with_capacity(placeable);
+    let mut y = body_top;
+    for (index, card) in cards.iter().take(placeable).enumerate() {
+        let height = need(card, levels[index]);
         planned.push(PlannedCard {
             card,
             x,
             top: y,
             width,
             height,
-            density,
+            density: SHEET_DENSITIES[levels[index]],
             split_columns,
         });
         y -= height + row_gap;

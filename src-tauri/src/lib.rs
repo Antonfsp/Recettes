@@ -7363,4 +7363,122 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn exports_event_recipes_sheet_pdf_shares_spare_column_space_before_shrinking() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
+        let garnish = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Tiny Garnish".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec!["Sprinkle it.".into()],
+                tags: vec![],
+                ingredient_lines: vec![numeric_ingredient_line(
+                    flour.id,
+                    "10",
+                    IngredientUnitKind::Mass,
+                    "g",
+                )],
+            })
+            .expect("save garnish");
+        let torte = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Towering Torte".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: (1..=18)
+                    .map(|step| format!("Perform detailed preparation step {step:02} carefully until smooth and glossy."))
+                    .collect(),
+                tags: vec![],
+                ingredient_lines: (1..=16)
+                    .map(|position| numeric_ingredient_line(
+                        flour.id,
+                        &format!("{}", 40 + position),
+                        IngredientUnitKind::Mass,
+                        "g",
+                    ))
+                    .collect(),
+            })
+            .expect("save torte");
+
+        let event = event_store
+            .save(EventInput {
+                id: None,
+                name: "Pastry Class".into(),
+                guest_count: 12,
+                meal_services: vec![MealServiceInput {
+                    id: None,
+                    name: "Session".into(),
+                    date_time: None,
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Menu".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![
+                            EventRecipeEntryInput {
+                                id: None,
+                                recipe_id: garnish.id,
+                                guest_count: None,
+                                position: 0,
+                            },
+                            EventRecipeEntryInput {
+                                id: None,
+                                recipe_id: torte.id,
+                                guest_count: None,
+                                position: 1,
+                            },
+                        ],
+                    }],
+                }],
+            })
+            .expect("save Event");
+
+        let output_path = temporary_directory.path().join("shared-space.pdf");
+        let connection = recipe_store.connection().expect("open test database");
+        export_event_recipes_sheet_pdf_to_connection(
+            &connection,
+            event.id,
+            &[garnish.id, torte.id],
+            6,
+            "en",
+            output_path.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
+        )
+        .expect("export shared-space sheet");
+
+        let pdf = std::fs::read(output_path).expect("read PDF");
+        let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
+            .expect("parse exported PDF");
+        // The short garnish leaves enough room for the whole torte in the same
+        // column; equal-slot allocation would have pushed the torte to page 2.
+        assert_eq!(parsed.pages.len(), 1);
+        let text = parsed
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Tiny Garnish"));
+        assert!(text.contains("Towering Torte"));
+        assert!(text.contains("step 18"));
+    }
 }
