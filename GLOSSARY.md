@@ -78,6 +78,32 @@ _Avoid_: ingredient (when referring to the recipe-specific quantity)
 A free-text non-numeric amount such as “to taste,” “as needed,” or “for garnish,” preserved per Recipe entry and excluded from scaling and numeric totals.
 _Avoid_: zero quantity
 
+## Units
+
+**Unit**:
+A named measurement label for a numeric **Ingredient line** quantity, such as `g`, `kg`, `clove`, or a chef-created count label.
+_Avoid_: amount, measure, qualitative unit
+
+**Unit kind**:
+The dimension a **Unit** measures: mass, volume, or count.
+_Avoid_: category, type
+
+**Unit origin**:
+Whether a count **Unit** is built in or created by the chef. Built-in count units keep bilingual labels and cannot be renamed.
+_Avoid_: unit kind, unit type
+
+**Unit catalog**:
+The chef’s collection of selectable count **Units**, including the built-in count units and any the chef adds.
+_Avoid_: unit list, custom units
+
+**Qualitative amount preset**:
+A reusable **Qualitative amount**, such as “to taste” or “for garnish,” that the chef can select instead of entering a numeric amount.
+_Avoid_: qualitative unit, unitless amount
+
+**Ingredient default amount**:
+The **Unit** or **Qualitative amount preset** preselected when an **Ingredient** is added to a Recipe; it can be overridden on each **Ingredient line** and does not constrain the amount actually used.
+_Avoid_: fixed amount, ingredient amount
+
 ## Planning output
 
 **Shopping list**:

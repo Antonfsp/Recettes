@@ -23,9 +23,25 @@ type Settings = {
   exportTemplate: string
 }
 
+type IngredientDefaultAmount = {
+  kind: 'unit' | 'qualitativePreset'
+  id: number
+  unit: IngredientUnit | null
+  qualitativeAmount: string | null
+  isArchived: boolean
+}
+
 type Ingredient = {
   id: number
   name: string
+  isArchived: boolean
+  defaultAmount: IngredientDefaultAmount | null
+}
+
+type Unit = {
+  id: number
+  origin: 'builtInCount' | 'customCount'
+  label: string
   isArchived: boolean
 }
 
@@ -106,8 +122,31 @@ function installTemporarySettingsDatabase() {
     CREATE TABLE ingredients (
       id INTEGER PRIMARY KEY,
       name TEXT NOT NULL,
+      archived INTEGER NOT NULL DEFAULT 0,
+      default_unit_id INTEGER,
+      default_qualitative_preset_id INTEGER
+    );
+    CREATE TABLE units (
+      id INTEGER PRIMARY KEY,
+      identity_key TEXT NOT NULL UNIQUE,
+      label TEXT NOT NULL,
+      is_builtin INTEGER NOT NULL DEFAULT 0,
       archived INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE qualitative_amount_presets (
+      id INTEGER PRIMARY KEY,
+      label TEXT NOT NULL,
+      archived INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO units (identity_key, label, is_builtin)
+      VALUES
+        ('builtin:piece', 'piece', 1),
+        ('builtin:clove', 'clove', 1),
+        ('builtin:can', 'can', 1),
+        ('builtin:bunch', 'bunch', 1),
+        ('builtin:slice', 'slice', 1),
+        ('builtin:leaf', 'leaf', 1),
+        ('builtin:sprig', 'sprig', 1);
     CREATE TABLE recipe_ingredient_lines (
       recipe_id INTEGER NOT NULL,
       position INTEGER NOT NULL,
@@ -213,7 +252,7 @@ function loadEventEntries(courseId: number, courseGuestCount: number) {
       position: entry.position,
       ingredientLines: ingredientLines.map((line) => ({
         position: line.position,
-        ingredient: { id: line.id, name: line.name, isArchived: line.isArchived === 1 },
+        ingredient: { id: line.id, name: line.name, isArchived: line.isArchived === 1, defaultAmount: null },
         displayQuantity: line.quantity === null
           ? null
           : scaleQuantityForDisplay(line.quantity, recipeYield, effectiveGuestCount),
@@ -273,7 +312,7 @@ function loadRecipe(id: number): Recipe {
 
   const lines = ingredientLines.map((line) => ({
     position: line.position,
-    ingredient: { id: line.id, name: line.name, isArchived: line.isArchived === 1 },
+    ingredient: { id: line.id, name: line.name, isArchived: line.isArchived === 1, defaultAmount: null },
     quantity: line.quantity,
     qualitativeAmount: line.qualitativeAmount,
     unit: line.unitKind && line.unitValue
@@ -431,6 +470,87 @@ function loadEvent(id: number) {
   }
 }
 
+function loadIngredient(id: number): Ingredient {
+  const row = database.prepare(
+    `SELECT id, name, archived,
+            default_unit_id AS unitId,
+            default_qualitative_preset_id AS presetId
+     FROM ingredients WHERE id = ?`,
+  ).get(id) as {
+    id: number
+    name: string
+    archived: number
+    unitId: number | null
+    presetId: number | null
+  }
+  if (!row) throw new Error(`Missing Ingredient ${id}`)
+  let defaultAmount: IngredientDefaultAmount | null = null
+  if (row.unitId !== null) {
+    const unit = database.prepare(
+      'SELECT id, is_builtin AS isBuiltin, label, archived FROM units WHERE id = ?',
+    ).get(row.unitId) as { id: number; isBuiltin: number; label: string; archived: number }
+    defaultAmount = {
+      kind: 'unit',
+      id: unit.id,
+      unit: {
+        kind: unit.isBuiltin === 1 ? 'builtInCount' : 'customCount',
+        value: unit.label,
+      },
+      qualitativeAmount: null,
+      isArchived: unit.archived === 1,
+    }
+  } else if (row.presetId !== null) {
+    const preset = database.prepare(
+      'SELECT id, label, archived FROM qualitative_amount_presets WHERE id = ?',
+    ).get(row.presetId) as { id: number; label: string; archived: number }
+    defaultAmount = {
+      kind: 'qualitativePreset',
+      id: preset.id,
+      unit: null,
+      qualitativeAmount: preset.label,
+      isArchived: preset.archived === 1,
+    }
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    isArchived: row.archived === 1,
+    defaultAmount,
+  }
+}
+
+function loadUnit(row: {
+  id: number
+  isBuiltin: number
+  label: string
+  archived: number
+}): Unit {
+  return {
+    id: row.id,
+    origin: row.isBuiltin === 1 ? 'builtInCount' : 'customCount',
+    label: row.label,
+    isArchived: row.archived === 1,
+  }
+}
+
+function unitReferenceCount(unit: Unit): number {
+  const unitKind = unit.origin === 'builtInCount' ? 'built_in_count' : 'custom_count'
+  const lineReferences = database.prepare(
+    `SELECT COUNT(*) AS count FROM recipe_ingredient_lines
+     WHERE unit_kind = ? AND lower(trim(unit_value)) = lower(trim(?))`,
+  ).get(unitKind, unit.label) as { count: number }
+  const defaultReferences = database.prepare(
+    'SELECT COUNT(*) AS count FROM ingredients WHERE default_unit_id = ?',
+  ).get(unit.id) as { count: number }
+  return lineReferences.count + defaultReferences.count
+}
+
+function presetReferenceCount(presetId: number): number {
+  return (database.prepare(
+    'SELECT COUNT(*) AS count FROM ingredients WHERE default_qualitative_preset_id = ?',
+  ).get(presetId) as { count: number }).count
+}
+
 function installTauriSettingsBridge() {
   vi.mocked(invoke).mockImplementation((async (command: string, args?: unknown) => {
     if (command === 'load_settings') {
@@ -564,20 +684,166 @@ function installTauriSettingsBridge() {
     }
 
     if (command === 'list_ingredients') {
-      return database.prepare(
-        'SELECT id, name, archived = 1 AS isArchived FROM ingredients WHERE archived = 0 ORDER BY name COLLATE NOCASE',
-      ).all()
+      return (database.prepare(
+        'SELECT id FROM ingredients WHERE archived = 0 ORDER BY name COLLATE NOCASE',
+      ).all() as { id: number }[]).map(({ id }) => loadIngredient(id))
     }
 
     if (command === 'list_archived_ingredients') {
-      return database.prepare(
-        `SELECT i.id, i.name, 1 AS isArchived,
-                (SELECT COUNT(*) FROM recipe_ingredient_lines l WHERE l.ingredient_id = i.id) AS referenceCount
-         FROM ingredients i WHERE archived = 1 ORDER BY name COLLATE NOCASE`,
-      ).all().map((row: any) => ({
-        ingredient: { id: row.id, name: row.name, isArchived: Boolean(row.isArchived) },
-        referenceCount: row.referenceCount,
+      return (database.prepare(
+        'SELECT id FROM ingredients WHERE archived = 1 ORDER BY name COLLATE NOCASE',
+      ).all() as { id: number }[]).map(({ id }) => ({
+        ingredient: loadIngredient(id),
+        referenceCount: (database.prepare(
+          'SELECT COUNT(*) AS count FROM recipe_ingredient_lines WHERE ingredient_id = ?',
+        ).get(id) as { count: number }).count,
       }))
+    }
+
+    if (command === 'list_units') {
+      const builtInOrder = ['piece', 'clove', 'can', 'bunch', 'slice', 'leaf', 'sprig']
+      const units = (database.prepare(
+        'SELECT id, is_builtin AS isBuiltin, label, archived FROM units WHERE archived = 0',
+      ).all() as Array<{ id: number; isBuiltin: number; label: string; archived: number }>)
+        .map(loadUnit)
+      return units.sort((left, right) => {
+        if (left.origin !== right.origin) return left.origin === 'builtInCount' ? -1 : 1
+        if (left.origin === 'builtInCount') {
+          return builtInOrder.indexOf(left.label) - builtInOrder.indexOf(right.label)
+        }
+        return left.label.localeCompare(right.label)
+      })
+    }
+
+    if (command === 'list_archived_units') {
+      return (database.prepare(
+        'SELECT id, is_builtin AS isBuiltin, label, archived FROM units WHERE archived = 1',
+      ).all() as Array<{ id: number; isBuiltin: number; label: string; archived: number }>)
+        .map((row) => {
+          const unit = loadUnit(row)
+          return { unit, referenceCount: unitReferenceCount(unit) }
+        })
+    }
+
+    if (command === 'create_unit') {
+      const { label } = args as { label: string }
+      const trimmed = label.trim()
+      const result = database.prepare(
+        'INSERT INTO units (identity_key, label, is_builtin) VALUES (?, ?, 0)',
+      ).run(`custom:${trimmed.toLowerCase()}`, trimmed)
+      return loadUnit(
+        database.prepare(
+          'SELECT id, is_builtin AS isBuiltin, label, archived FROM units WHERE id = ?',
+        ).get(Number(result.lastInsertRowid)) as {
+          id: number; isBuiltin: number; label: string; archived: number
+        },
+      )
+    }
+
+    if (command === 'rename_unit') {
+      const { id, label } = args as { id: number; label: string }
+      const current = database.prepare(
+        'SELECT id, is_builtin AS isBuiltin, label, archived FROM units WHERE id = ?',
+      ).get(id) as { id: number; isBuiltin: number; label: string; archived: number }
+      if (current.isBuiltin === 1) {
+        throw new Error('Built-in units cannot be renamed.')
+      }
+      database.prepare(
+        'UPDATE units SET label = ?, identity_key = ? WHERE id = ?',
+      ).run(label.trim(), `custom:${label.trim().toLowerCase()}`, id)
+      database.prepare(
+        `UPDATE recipe_ingredient_lines SET unit_value = ?
+         WHERE unit_kind = 'custom_count' AND lower(trim(unit_value)) = lower(trim(?))`,
+      ).run(label.trim(), current.label)
+      return loadUnit(
+        database.prepare(
+          'SELECT id, is_builtin AS isBuiltin, label, archived FROM units WHERE id = ?',
+        ).get(id) as { id: number; isBuiltin: number; label: string; archived: number },
+      )
+    }
+
+    if (command === 'archive_unit' || command === 'restore_unit') {
+      const { id } = args as { id: number }
+      database.prepare('UPDATE units SET archived = ? WHERE id = ?')
+        .run(command === 'archive_unit' ? 1 : 0, id)
+      return loadUnit(
+        database.prepare(
+          'SELECT id, is_builtin AS isBuiltin, label, archived FROM units WHERE id = ?',
+        ).get(id) as { id: number; isBuiltin: number; label: string; archived: number },
+      )
+    }
+
+    if (command === 'delete_archived_unit') {
+      const { id } = args as { id: number }
+      const unit = loadUnit(database.prepare(
+        'SELECT id, is_builtin AS isBuiltin, label, archived FROM units WHERE id = ?',
+      ).get(id) as { id: number; isBuiltin: number; label: string; archived: number })
+      if (!unit.isArchived || unitReferenceCount(unit) > 0) {
+        throw new Error('Unit cannot be permanently deleted.')
+      }
+      database.prepare('DELETE FROM units WHERE id = ?').run(id)
+      return undefined
+    }
+
+    if (command === 'list_qualitative_amount_presets') {
+      return database.prepare(
+        'SELECT id, label, archived FROM qualitative_amount_presets WHERE archived = 0 ORDER BY label COLLATE NOCASE',
+      ).all().map((row: any) => ({
+        id: row.id,
+        label: row.label,
+        isArchived: row.archived === 1,
+      }))
+    }
+
+    if (command === 'list_archived_qualitative_amount_presets') {
+      return database.prepare(
+        'SELECT id, label, archived FROM qualitative_amount_presets WHERE archived = 1 ORDER BY label COLLATE NOCASE',
+      ).all().map((row: any) => ({
+        preset: { id: row.id, label: row.label, isArchived: true },
+        referenceCount: presetReferenceCount(row.id),
+      }))
+    }
+
+    if (command === 'create_qualitative_amount_preset') {
+      const { label } = args as { label: string }
+      const result = database.prepare(
+        'INSERT INTO qualitative_amount_presets (label) VALUES (?)',
+      ).run(label.trim())
+      return {
+        id: Number(result.lastInsertRowid),
+        label: label.trim(),
+        isArchived: false,
+      }
+    }
+
+    if (command === 'rename_qualitative_amount_preset') {
+      const { id, label } = args as { id: number; label: string }
+      database.prepare(
+        'UPDATE qualitative_amount_presets SET label = ? WHERE id = ?',
+      ).run(label.trim(), id)
+      return { id, label: label.trim(), isArchived: false }
+    }
+
+    if (command === 'archive_qualitative_amount_preset' || command === 'restore_qualitative_amount_preset') {
+      const { id } = args as { id: number }
+      database.prepare('UPDATE qualitative_amount_presets SET archived = ? WHERE id = ?')
+        .run(command === 'archive_qualitative_amount_preset' ? 1 : 0, id)
+      const preset = database.prepare(
+        'SELECT id, label, archived FROM qualitative_amount_presets WHERE id = ?',
+      ).get(id) as { id: number; label: string; archived: number }
+      return { id: preset.id, label: preset.label, isArchived: preset.archived === 1 }
+    }
+
+    if (command === 'delete_archived_qualitative_amount_preset') {
+      const { id } = args as { id: number }
+      const preset = database.prepare(
+        'SELECT id, label, archived FROM qualitative_amount_presets WHERE id = ?',
+      ).get(id) as { id: number; label: string; archived: number }
+      if (!preset || preset.archived !== 1 || presetReferenceCount(id) > 0) {
+        throw new Error('Qualitative amount cannot be permanently deleted.')
+      }
+      database.prepare('DELETE FROM qualitative_amount_presets WHERE id = ?').run(id)
+      return undefined
     }
 
     if (command === 'list_events') {
@@ -643,24 +909,47 @@ function installTauriSettingsBridge() {
     }
 
     if (command === 'create_ingredient') {
-      const { name } = args as { name: string }
-      const result = database.prepare('INSERT INTO ingredients (name) VALUES (?)').run(name.trim())
-      return { id: Number(result.lastInsertRowid), name: name.trim(), isArchived: false }
+      const { name, defaultAmount } = args as {
+        name: string
+        defaultAmount: { kind: 'unit' | 'qualitativePreset'; id: number } | null
+      }
+      const unitId = defaultAmount?.kind === 'unit' ? defaultAmount.id : null
+      const presetId = defaultAmount?.kind === 'qualitativePreset' ? defaultAmount.id : null
+      const result = database.prepare(
+        `INSERT INTO ingredients (name, default_unit_id, default_qualitative_preset_id)
+         VALUES (?, ?, ?)`,
+      ).run(name.trim(), unitId, presetId)
+      return loadIngredient(Number(result.lastInsertRowid))
+    }
+
+    if (command === 'set_ingredient_default_amount') {
+      const { id, defaultAmount } = args as {
+        id: number
+        defaultAmount: { kind: 'unit' | 'qualitativePreset'; id: number } | null
+      }
+      database.prepare(
+        `UPDATE ingredients
+         SET default_unit_id = ?, default_qualitative_preset_id = ?
+         WHERE id = ?`,
+      ).run(
+        defaultAmount?.kind === 'unit' ? defaultAmount.id : null,
+        defaultAmount?.kind === 'qualitativePreset' ? defaultAmount.id : null,
+        id,
+      )
+      return loadIngredient(id)
     }
 
     if (command === 'rename_ingredient') {
       const { id, name } = args as { id: number; name: string }
       database.prepare('UPDATE ingredients SET name = ? WHERE id = ?').run(name.trim(), id)
-      return { id, name: name.trim(), isArchived: false }
+      return loadIngredient(id)
     }
 
     if (command === 'archive_ingredient' || command === 'restore_ingredient') {
       const { id } = args as { id: number }
       database.prepare('UPDATE ingredients SET archived = ? WHERE id = ?')
         .run(command === 'archive_ingredient' ? 1 : 0, id)
-      const ingredient = database.prepare('SELECT id, name, archived = 1 AS isArchived FROM ingredients WHERE id = ?')
-        .get(id) as { id: number; name: string; isArchived: number }
-      return { ...ingredient, isArchived: Boolean(ingredient.isArchived) }
+      return loadIngredient(id)
     }
 
     if (command === 'delete_archived_ingredient') {
@@ -782,6 +1071,31 @@ describe('first-run experience', () => {
         .toEqual(['Flour500 g', 'Saltto taste'])
       const preparationSection = within(dialog).getByRole('region', { name: 'Preparation' })
       expect(within(preparationSection).getAllByRole('listitem')).toHaveLength(2)
+    })
+
+    it('matches a line unit to the unit catalog without regard to label case', async () => {
+      Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+      database.exec(`
+        INSERT INTO units (id, identity_key, label, is_builtin, archived)
+          VALUES (100, 'custom:pinch', 'pinch', 0, 0);
+        INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Salted', 1);
+        INSERT INTO ingredients (id, name) VALUES (1, 'Salt');
+        INSERT INTO recipe_ingredient_lines
+          (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+          VALUES (1, 0, 1, '1', 'custom_count', 'Pinch');
+      `)
+
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Recipes' })
+      const card = screen.getByRole('heading', { name: 'Salted' }).closest('article')!
+      const user = userEvent.setup()
+      await user.click(within(card).getByRole('button', { name: 'Open recipe details: Salted' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Salted' })
+      await user.click(within(dialog).getByRole('button', { name: 'Edit recipe' }))
+      await user.click(screen.getByRole('button', { name: 'Edit line Salt' }))
+      const unitPicker = screen.getByRole('combobox', { name: 'Unit' })
+      expect(unitPicker).toHaveTextContent('pinch')
+      expect(unitPicker).not.toHaveTextContent('archived')
     })
 
     it('closes Recipe details by button, Escape, or backdrop without losing the list search', async () => {
@@ -1169,7 +1483,7 @@ describe('first-run experience', () => {
         }),
       )
 
-      await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+      await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
       await user.click(screen.getByRole('button', { name: 'Rename Flour' }))
       const ingredientName = screen.getByRole('textbox', { name: 'Ingredient name' })
       fireEvent.change(ingredientName, { target: { value: 'Bread flour' } })
@@ -1395,7 +1709,7 @@ describe('first-run experience', () => {
     expect(await screen.findByRole('heading', { name: 'Family dinner' })).toBeVisible()
     expect(screen.getByText('Bread')).toBeVisible()
 
-    await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+    await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
     await user.click(screen.getByRole('button', { name: 'Archive Flour' }))
     expect(screen.queryByText('Flour')).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Archived' }))
@@ -1424,7 +1738,7 @@ describe('first-run experience', () => {
     await user.click(screen.getByRole('button', { name: 'Restore Flour' }))
     await user.click(screen.getByRole('button', { name: 'Recipes' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
-    await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+    await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
     expect(await screen.findByText('Flour')).toBeVisible()
   })
 
@@ -1442,7 +1756,7 @@ describe('first-run experience', () => {
     const oldSoupCard = screen.getByRole('heading', { name: 'Old soup' }).closest('article')!
     await user.click(within(oldSoupCard).getByRole('button', { name: 'Open recipe details: Old soup' }))
     await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Archive' }))
-    await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+    await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
     await user.click(screen.getByRole('button', { name: 'Archive Old spice' }))
     await user.click(screen.getByRole('button', { name: 'Archived' }))
 
@@ -1458,6 +1772,280 @@ describe('first-run experience', () => {
     expect(invoke).toHaveBeenCalledWith('delete_archived_recipe', { id: 1 })
     expect(invoke).toHaveBeenCalledWith('delete_archived_ingredient', { id: 1 })
     confirm.mockRestore()
+  })
+
+  it('manages count units and qualitative amounts in the Ingredients & Units catalog', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
+    expect(screen.getByRole('heading', { name: 'Ingredients & Units' })).toBeVisible()
+    expect(screen.getByRole('tab', { name: 'Ingredients' })).toHaveAttribute('aria-selected', 'true')
+    await user.click(screen.getByRole('tab', { name: 'Units' }))
+
+    const countSection = screen.getByRole('heading', { name: 'Count units' }).closest('section')!
+    expect(within(countSection).getByText('clove')).toBeVisible()
+    expect(within(countSection).queryByText('g')).not.toBeInTheDocument()
+
+    await user.type(within(countSection).getByRole('textbox', { name: 'New unit label' }), 'packet')
+    await user.click(within(countSection).getByRole('button', { name: 'Add unit' }))
+    expect(await within(countSection).findByText('packet')).toBeVisible()
+    expect(invoke).toHaveBeenCalledWith('create_unit', { label: 'packet' })
+
+    await user.click(within(countSection).getByRole('button', { name: 'Rename unit packet' }))
+    const renameInput = within(countSection).getByRole('textbox', { name: 'Rename unit' })
+    await user.clear(renameInput)
+    await user.type(renameInput, 'sachet')
+    await user.click(within(countSection).getByRole('button', { name: 'Save unit' }))
+    expect(await within(countSection).findByText('sachet')).toBeVisible()
+    expect(within(countSection).queryByRole('button', { name: 'Rename unit clove' }))
+      .not.toBeInTheDocument()
+
+    await user.click(within(countSection).getByRole('button', { name: 'Archive sachet' }))
+    expect(within(countSection).queryByText('sachet')).not.toBeInTheDocument()
+
+    const presetSection = screen.getByRole('heading', { name: 'Qualitative amounts' }).closest('section')!
+    await user.type(
+      within(presetSection).getByRole('textbox', { name: 'New qualitative amount' }),
+      'to taste',
+    )
+    await user.click(within(presetSection).getByRole('button', { name: 'Add qualitative amount' }))
+    expect(await within(presetSection).findByText('to taste')).toBeVisible()
+
+    await user.click(within(presetSection).getByRole('button', { name: 'Rename to taste' }))
+    const presetInput = within(presetSection).getByRole('textbox', { name: 'Rename' })
+    await user.clear(presetInput)
+    await user.type(presetInput, 'as needed')
+    await user.click(within(presetSection).getByRole('button', { name: 'Save qualitative amount' }))
+    expect(await within(presetSection).findByText('as needed')).toBeVisible()
+    await user.click(within(presetSection).getByRole('button', { name: 'Archive as needed' }))
+    expect(within(presetSection).queryByText('as needed')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Archived' }))
+    const archivedUnits = (await screen.findByRole('heading', { name: 'Archived units' })).closest('section')!
+    expect(within(archivedUnits).getByText('sachet')).toBeVisible()
+    expect(within(archivedUnits).getByRole('button', { name: 'Delete permanently sachet' }))
+      .toBeEnabled()
+    await user.click(within(archivedUnits).getByRole('button', { name: 'Restore sachet' }))
+    await waitFor(() => expect(within(archivedUnits).queryByText('sachet')).not.toBeInTheDocument())
+
+    const archivedPresets = screen
+      .getByRole('heading', { name: 'Archived qualitative amounts' })
+      .closest('section')!
+    expect(within(archivedPresets).getByText('as needed')).toBeVisible()
+    await user.click(within(archivedPresets).getByRole('button', { name: 'Restore as needed' }))
+    await waitFor(() =>
+      expect(within(archivedPresets).queryByText('as needed')).not.toBeInTheDocument())
+  })
+
+  it('keeps referenced archived units and deletes unused archived qualitative amounts', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO units (id, identity_key, label, is_builtin, archived)
+        VALUES (100, 'custom:packet', 'packet', 0, 1);
+      INSERT INTO ingredients (id, name, archived, default_unit_id)
+        VALUES (1, 'Flour', 0, 100);
+      INSERT INTO qualitative_amount_presets (id, label, archived)
+        VALUES (200, 'for garnish', 1);
+    `)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('button', { name: 'Archived' }))
+
+    const unitsSection = (await screen.findByRole('heading', { name: 'Archived units' }))
+      .closest('section')!
+    expect(within(unitsSection).getByRole('button', { name: 'Delete permanently packet' }))
+      .toBeDisabled()
+
+    const presetSection = screen
+      .getByRole('heading', { name: 'Archived qualitative amounts' })
+      .closest('section')!
+    const deletePreset = within(presetSection)
+      .getByRole('button', { name: 'Delete permanently for garnish' })
+    expect(deletePreset).toBeEnabled()
+    await user.click(deletePreset)
+    await waitFor(() =>
+      expect(within(presetSection).queryByText('for garnish')).not.toBeInTheDocument())
+    confirm.mockRestore()
+
+    await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
+    expect(await screen.findByText('packet (archived)')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Recipes' }))
+    await user.click(await screen.findByRole('button', { name: 'Add a recipe' }))
+    const ingredientSearch = screen.getByRole('combobox', { name: 'Choose an ingredient' })
+    await user.type(ingredientSearch, 'Flour')
+    await user.click(screen.getByRole('option', { name: 'Flour' }))
+    expect(screen.getByRole('combobox', { name: 'Unit' })).toHaveTextContent('packet (archived)')
+  })
+
+  it('creates Ingredients with default amounts and prefills them on Recipe lines', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    const unitId = Number(database.prepare(
+      "INSERT INTO units (identity_key, label, is_builtin) VALUES ('custom:packet', 'packet', 0)",
+    ).run().lastInsertRowid)
+    const presetId = Number(database.prepare(
+      "INSERT INTO qualitative_amount_presets (label) VALUES ('to taste')",
+    ).run().lastInsertRowid)
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
+
+    await user.type(screen.getByRole('textbox', { name: 'New ingredient name' }), 'Flour')
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Default amount' }),
+      `unit:${unitId}`,
+    )
+    await user.click(screen.getByRole('button', { name: 'Add ingredient' }))
+    expect(await screen.findByText('Flour')).toBeVisible()
+
+    await user.type(screen.getByRole('textbox', { name: 'New ingredient name' }), 'Salt')
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Default amount' }),
+      `preset:${presetId}`,
+    )
+    await user.click(screen.getByRole('button', { name: 'Add ingredient' }))
+    expect(await screen.findByText('Salt')).toBeVisible()
+
+    await user.type(screen.getByRole('textbox', { name: 'New ingredient name' }), 'Pepper')
+    await user.click(screen.getByRole('button', { name: 'Add ingredient' }))
+    expect(await screen.findByText('Pepper')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Recipes' }))
+    await user.click(await screen.findByRole('button', { name: 'Add a recipe' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Title' }), { target: { value: 'Bread' } })
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), {
+      target: { value: '2' },
+    })
+
+    const ingredientSearch = screen.getByRole('combobox', { name: 'Choose an ingredient' })
+    await user.type(ingredientSearch, 'Flour')
+    await user.click(screen.getByRole('option', { name: 'Flour' }))
+    expect(screen.getByRole('combobox', { name: 'Unit' })).toHaveTextContent('packet')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Quantity' }), { target: { value: '2' } })
+    await user.click(screen.getByRole('button', { name: 'Add ingredient line' }))
+
+    await user.type(ingredientSearch, 'Salt')
+    await user.click(screen.getByRole('option', { name: 'Salt' }))
+    expect(screen.getByRole('combobox', { name: 'Amount type' })).toHaveTextContent('Qualitative')
+    expect(screen.getByRole('textbox', { name: 'Qualitative amount' })).toHaveValue('to taste')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Qualitative amount' }), {
+      target: { value: 'as needed' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Add ingredient line' }))
+
+    await user.type(ingredientSearch, 'Pepper')
+    await user.click(screen.getByRole('option', { name: 'Pepper' }))
+    expect(screen.getByRole('combobox', { name: 'Amount type' })).toHaveTextContent('Numeric')
+    expect(screen.getByRole('combobox', { name: 'Unit' })).toHaveTextContent('g')
+    expect(screen.queryByRole('textbox', { name: 'Qualitative amount' })).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Save recipe' }))
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+    expect(invoke).toHaveBeenLastCalledWith(
+      'save_recipe',
+      expect.objectContaining({
+        recipe: expect.objectContaining({
+          ingredientLines: [
+            expect.objectContaining({
+              ingredientId: 1,
+              quantity: '2',
+              unit: { kind: 'customCount', value: 'packet' },
+            }),
+            expect.objectContaining({
+              ingredientId: 2,
+              quantity: null,
+              qualitativeAmount: 'as needed',
+              unit: null,
+            }),
+          ],
+        }),
+      }),
+    )
+    const flourDefault = database.prepare(
+      'SELECT default_qualitative_preset_id AS presetId FROM ingredients WHERE id = 2',
+    ).get() as { presetId: number | null }
+    expect(flourDefault.presetId).toBe(presetId)
+
+    await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
+    const saltRow = (await screen.findByText('Salt')).closest('li')!
+    await user.click(within(saltRow).getByRole('button', { name: 'Rename Salt' }))
+    await user.selectOptions(
+      within(saltRow).getByRole('combobox', { name: 'Default amount' }),
+      `unit:${unitId}`,
+    )
+    await user.click(within(saltRow).getByRole('button', { name: 'Save ingredient' }))
+    await waitFor(() => {
+      const saltDefault = database.prepare(
+        'SELECT default_unit_id AS unitId FROM ingredients WHERE id = 2',
+      ).get() as { unitId: number | null }
+      expect(saltDefault.unitId).toBe(unitId)
+    })
+  })
+
+  it('creates units and qualitative amounts inline from the Recipe line picker', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec("INSERT INTO ingredients (id, name) VALUES (1, 'Flour');")
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(await screen.findByRole('button', { name: 'Add a recipe' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Title' }), { target: { value: 'Bread' } })
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Yield (servings)' }), {
+      target: { value: '2' },
+    })
+
+    const ingredientSearch = screen.getByRole('combobox', { name: 'Choose an ingredient' })
+    await user.type(ingredientSearch, 'Flour')
+    await user.click(screen.getByRole('option', { name: 'Flour' }))
+
+    await user.click(screen.getByRole('combobox', { name: 'Unit' }))
+    await user.click(screen.getByRole('option', { name: 'New unit…' }))
+    await user.type(screen.getByRole('textbox', { name: 'New unit label' }), 'packet')
+    await user.click(screen.getByRole('button', { name: 'Add unit' }))
+    expect(screen.getByRole('combobox', { name: 'Unit' })).toHaveTextContent('packet')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Quantity' }), { target: { value: '3' } })
+    await user.click(screen.getByRole('button', { name: 'Add ingredient line' }))
+
+    await user.type(ingredientSearch, 'Flour')
+    await user.click(screen.getByRole('option', { name: 'Flour' }))
+    await user.click(screen.getByRole('combobox', { name: 'Amount type' }))
+    await user.click(screen.getByRole('option', { name: 'Qualitative' }))
+    await user.click(screen.getByRole('combobox', { name: 'Qualitative preset' }))
+    await user.click(screen.getByRole('option', { name: 'New qualitative amount…' }))
+    await user.type(screen.getByRole('textbox', { name: 'New qualitative amount' }), 'to taste')
+    await user.click(screen.getByRole('button', { name: 'Add qualitative amount' }))
+    expect(screen.getByRole('textbox', { name: 'Qualitative amount' })).toHaveValue('to taste')
+    await user.click(screen.getByRole('button', { name: 'Add ingredient line' }))
+
+    await user.click(screen.getByRole('button', { name: 'Save recipe' }))
+    expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
+    expect(invoke).toHaveBeenLastCalledWith(
+      'save_recipe',
+      expect.objectContaining({
+        recipe: expect.objectContaining({
+          ingredientLines: [
+            expect.objectContaining({
+              quantity: '3',
+              unit: { kind: 'customCount', value: 'packet' },
+            }),
+            expect.objectContaining({
+              quantity: null,
+              qualitativeAmount: 'to taste',
+              unit: null,
+            }),
+          ],
+        }),
+      }),
+    )
+    expect(invoke).toHaveBeenCalledWith('create_unit', { label: 'packet' })
+    expect(invoke).toHaveBeenCalledWith(
+      'create_qualitative_amount_preset',
+      { label: 'to taste' },
+    )
   })
 
   it('exports an Event planning PDF even when its menu has no Recipes', async () => {
@@ -1782,7 +2370,7 @@ describe('first-run experience', () => {
     expect(within(restoredBreadDialog).getByText('4 servings')).toBeVisible()
     await user.click(within(restoredBreadDialog).getByRole('button', { name: 'Close recipe details' }))
 
-    await user.click(screen.getByRole('button', { name: 'Ingredients' }))
+    await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
     await user.click(screen.getByRole('button', { name: 'Rename Flour' }))
     fireEvent.change(screen.getByRole('textbox', { name: 'Ingredient name' }), {
       target: { value: 'Bread flour' },

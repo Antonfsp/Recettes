@@ -15,17 +15,56 @@ type Settings = {
   exportTemplate: ExportTemplate
 }
 
-type Ingredient = {
-  id: number
-  name: string
-  isArchived: boolean
-}
+type UnitOrigin = 'builtInCount' | 'customCount'
 
 type IngredientUnitKind = 'mass' | 'volume' | 'builtInCount' | 'customCount'
 
 type IngredientUnit = {
   kind: IngredientUnitKind
   value: string
+}
+
+type Unit = {
+  id: number
+  origin: UnitOrigin
+  label: string
+  isArchived: boolean
+}
+
+type ArchivedUnit = {
+  unit: Unit
+  referenceCount: number
+}
+
+type QualitativeAmountPreset = {
+  id: number
+  label: string
+  isArchived: boolean
+}
+
+type ArchivedQualitativeAmountPreset = {
+  preset: QualitativeAmountPreset
+  referenceCount: number
+}
+
+type IngredientDefaultAmountKind = 'unit' | 'qualitativePreset'
+
+type IngredientDefaultAmountInput = {
+  kind: IngredientDefaultAmountKind
+  id: number
+}
+
+type IngredientDefaultAmount = IngredientDefaultAmountInput & {
+  unit: IngredientUnit | null
+  qualitativeAmount: string | null
+  isArchived: boolean
+}
+
+type Ingredient = {
+  id: number
+  name: string
+  isArchived: boolean
+  defaultAmount: IngredientDefaultAmount | null
 }
 
 type RecipeIngredientLineInput = {
@@ -169,6 +208,26 @@ const copy = {
   en: {
     recipes: 'Recipes',
     ingredients: 'Ingredients',
+    ingredientsAndUnits: 'Ingredients & Units',
+    ingredientsTab: 'Ingredients',
+    unitsTab: 'Units',
+    countUnitsHeading: 'Count units',
+    qualitativeAmountsHeading: 'Qualitative amounts',
+    newUnit: 'New unit…',
+    newQualitativeAmount: 'New qualitative amount…',
+    newUnitName: 'New unit label',
+    newQualitativeAmountName: 'New qualitative amount',
+    addUnit: 'Add unit',
+    addQualitativeAmount: 'Add qualitative amount',
+    saveUnit: 'Save unit',
+    saveQualitativeAmount: 'Save qualitative amount',
+    renameUnit: 'Rename unit',
+    unitNameRequired: 'Enter a unit label.',
+    defaultAmount: 'Default amount',
+    defaultAmountNone: 'No default amount',
+    defaultAmountArchived: 'archived',
+    qualitativePreset: 'Qualitative preset',
+    qualitativePresetFreeText: 'Type a custom amount',
     events: 'Events',
     archived: 'Archived',
     settings: 'Settings',
@@ -236,6 +295,9 @@ const copy = {
     saveIngredient: 'Save ingredient',
     loadIngredientsError: 'The Ingredient catalog could not be loaded.',
     saveIngredientError: 'The Ingredient could not be saved.',
+    loadUnitsError: 'The Unit catalog could not be loaded.',
+    saveUnitError: 'The Unit could not be saved.',
+    saveQualitativeAmountError: 'The qualitative amount could not be saved.',
     addIngredientLine: 'Add ingredient line',
     editIngredientLine: 'Edit line',
     updateIngredientLine: 'Update ingredient line',
@@ -304,6 +366,8 @@ const copy = {
     saveEventError: 'The Event could not be saved.',
     archiveRecipes: 'Archived Recipes',
     archiveIngredients: 'Archived Ingredients',
+    archiveUnits: 'Archived units',
+    archiveQualitativeAmounts: 'Archived qualitative amounts',
     archive: 'Archive',
     restore: 'Restore',
     deletePermanently: 'Delete permanently',
@@ -322,6 +386,26 @@ const copy = {
   fr: {
     recipes: 'Recettes',
     ingredients: 'Ingrédients',
+    ingredientsAndUnits: 'Ingrédients et unités',
+    ingredientsTab: 'Ingrédients',
+    unitsTab: 'Unités',
+    countUnitsHeading: 'Unités de comptage',
+    qualitativeAmountsHeading: 'Quantités qualitatives',
+    newUnit: 'Nouvelle unité…',
+    newQualitativeAmount: 'Nouvelle quantité qualitative…',
+    newUnitName: 'Libellé de la nouvelle unité',
+    newQualitativeAmountName: 'Nouvelle quantité qualitative',
+    addUnit: 'Ajouter une unité',
+    addQualitativeAmount: 'Ajouter une quantité qualitative',
+    saveUnit: 'Enregistrer l’unité',
+    saveQualitativeAmount: 'Enregistrer la quantité qualitative',
+    renameUnit: 'Renommer l’unité',
+    unitNameRequired: 'Saisissez un libellé d’unité.',
+    defaultAmount: 'Quantité par défaut',
+    defaultAmountNone: 'Aucune quantité par défaut',
+    defaultAmountArchived: 'archivée',
+    qualitativePreset: 'Quantité qualitative prédéfinie',
+    qualitativePresetFreeText: 'Saisir une quantité personnalisée',
     events: 'Événements',
     archived: 'Archivées',
     settings: 'Paramètres',
@@ -389,6 +473,9 @@ const copy = {
     saveIngredient: 'Enregistrer l’ingrédient',
     loadIngredientsError: 'Le catalogue d’ingrédients n’a pas pu être chargé.',
     saveIngredientError: 'L’ingrédient n’a pas pu être enregistré.',
+    loadUnitsError: 'Le catalogue d’unités n’a pas pu être chargé.',
+    saveUnitError: 'L’unité n’a pas pu être enregistrée.',
+    saveQualitativeAmountError: 'La quantité qualitative n’a pas pu être enregistrée.',
     addIngredientLine: 'Ajouter à la recette',
     editIngredientLine: 'Modifier la ligne',
     updateIngredientLine: 'Enregistrer la ligne',
@@ -457,6 +544,8 @@ const copy = {
     saveEventError: 'L’événement n’a pas pu être enregistré.',
     archiveRecipes: 'Recettes archivées',
     archiveIngredients: 'Ingrédients archivés',
+    archiveUnits: 'Unités archivées',
+    archiveQualitativeAmounts: 'Quantités qualitatives archivées',
     archive: 'Archiver',
     restore: 'Restaurer',
     deletePermanently: 'Supprimer définitivement',
@@ -541,24 +630,107 @@ function CloseIcon() {
   )
 }
 
+function DefaultAmountField({
+  id,
+  value,
+  units,
+  presets,
+  archivedUnits = [],
+  archivedPresets = [],
+  text,
+  language,
+  onChange,
+}: {
+  id: string
+  value: string
+  units: Unit[]
+  presets: QualitativeAmountPreset[]
+  archivedUnits?: ArchivedUnit[]
+  archivedPresets?: ArchivedQualitativeAmountPreset[]
+  text: RecipeListText
+  language: Language
+  onChange: (value: string) => void
+}) {
+  const selectedUnitId = value.startsWith('unit:') ? Number(value.slice('unit:'.length)) : null
+  const selectedPresetId = value.startsWith('preset:')
+    ? Number(value.slice('preset:'.length))
+    : null
+  const selectedArchivedUnit = selectedUnitId === null
+    ? undefined
+    : archivedUnits.find(({ unit }) => unit.id === selectedUnitId)?.unit
+  const selectedArchivedPreset = selectedPresetId === null
+    ? undefined
+    : archivedPresets.find(({ preset }) => preset.id === selectedPresetId)?.preset
+  const unitChoices = selectedArchivedUnit
+    ? [...units, selectedArchivedUnit]
+    : units
+  const presetChoices = selectedArchivedPreset
+    ? [...presets, selectedArchivedPreset]
+    : presets
+  return (
+    <label className="default-amount-field" htmlFor={id}>
+      <span>{text.defaultAmount}</span>
+      <select id={id} value={value} onChange={(event) => onChange(event.target.value)}>
+        <option value="">{text.defaultAmountNone}</option>
+        {unitChoices.length > 0 && (
+          <optgroup label={text.countUnitsHeading}>
+            {unitChoices.map((unit) => (
+              <option value={`unit:${unit.id}`} key={`unit-${unit.id}`}>
+                {catalogUnitLabel(unit, language)}
+                {unit.isArchived ? ` (${text.defaultAmountArchived})` : ''}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {presetChoices.length > 0 && (
+          <optgroup label={text.qualitativeAmountsHeading}>
+            {presetChoices.map((preset) => (
+              <option value={`preset:${preset.id}`} key={`preset-${preset.id}`}>
+                {preset.label}
+                {preset.isArchived ? ` (${text.defaultAmountArchived})` : ''}
+              </option>
+            ))}
+          </optgroup>
+        )}
+      </select>
+    </label>
+  )
+}
+
 function App() {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [recipes, setRecipes] = useState<Recipe[]>([])
   const [ingredients, setIngredients] = useState<Ingredient[]>([])
+  const [units, setUnits] = useState<Unit[]>([])
+  const [qualitativePresets, setQualitativePresets] = useState<QualitativeAmountPreset[]>([])
   const [archivedRecipes, setArchivedRecipes] = useState<ArchivedRecipe[]>([])
   const [archivedIngredients, setArchivedIngredients] = useState<ArchivedIngredient[]>([])
+  const [archivedUnits, setArchivedUnits] = useState<ArchivedUnit[]>([])
+  const [archivedQualitativePresets, setArchivedQualitativePresets] = useState<
+    ArchivedQualitativeAmountPreset[]
+  >([])
   const [recipeSearch, setRecipeSearch] = useState('')
   const [eventSearch, setEventSearch] = useState('')
   const [ingredientSearch, setIngredientSearch] = useState('')
+  const [ingredientTab, setIngredientTab] = useState<'ingredients' | 'units'>('ingredients')
   const [recipeDraft, setRecipeDraft] = useState<RecipeDraft | null>(null)
   const [events, setEvents] = useState<EventPlan[]>([])
   const [eventDraft, setEventDraft] = useState<EventDraft | null>(null)
   const [eventError, setEventError] = useState<string | null>(null)
   const [recipeError, setRecipeError] = useState<string | null>(null)
   const [ingredientName, setIngredientName] = useState('')
+  const [ingredientDefault, setIngredientDefault] = useState('')
   const [editingIngredientId, setEditingIngredientId] = useState<number | null>(null)
   const [editingIngredientName, setEditingIngredientName] = useState('')
+  const [editingIngredientDefault, setEditingIngredientDefault] = useState('')
   const [ingredientError, setIngredientError] = useState<string | null>(null)
+  const [unitName, setUnitName] = useState('')
+  const [presetName, setPresetName] = useState('')
+  const [editingUnitId, setEditingUnitId] = useState<number | null>(null)
+  const [editingUnitName, setEditingUnitName] = useState('')
+  const [editingPresetId, setEditingPresetId] = useState<number | null>(null)
+  const [editingPresetName, setEditingPresetName] = useState('')
+  const [unitsError, setUnitsError] = useState<string | null>(null)
   const [archivedError, setArchivedError] = useState<string | null>(null)
   const [savingRecipe, setSavingRecipe] = useState(false)
   const [activeScreen, setActiveScreen] = useState<Screen>('recipes')
@@ -614,6 +786,27 @@ function App() {
   }, [libraryReloadCounter])
 
   useEffect(() => {
+    let active = true
+    Promise.all([
+      invoke<Unit[]>('list_units'),
+      invoke<QualitativeAmountPreset[]>('list_qualitative_amount_presets'),
+    ])
+      .then(([loadedUnits, loadedPresets]) => {
+        if (active) {
+          setUnits(loadedUnits)
+          setQualitativePresets(loadedPresets)
+        }
+      })
+      .catch(() => {
+        if (active) setUnitsError(copy[getSystemLanguage()].loadUnitsError)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [libraryReloadCounter])
+
+  useEffect(() => {
     if (activeScreen !== 'events') return
     let active = true
     invoke<EventPlan[]>('list_events')
@@ -634,17 +827,40 @@ function App() {
     Promise.all([
       invoke<ArchivedRecipe[]>('list_archived_recipes', { query: null }),
       invoke<ArchivedIngredient[]>('list_archived_ingredients'),
+      invoke<ArchivedUnit[]>('list_archived_units'),
+      invoke<ArchivedQualitativeAmountPreset[]>('list_archived_qualitative_amount_presets'),
     ])
-      .then(([loadedRecipes, loadedIngredients]) => {
+      .then(([loadedRecipes, loadedIngredients, loadedUnits, loadedPresets]) => {
         if (active) {
           setArchivedRecipes(loadedRecipes)
           setArchivedIngredients(loadedIngredients)
+          setArchivedUnits(loadedUnits)
+          setArchivedQualitativePresets(loadedPresets)
           setArchivedError(null)
         }
       })
       .catch(() => {
         if (active) setArchivedError(copy[getSystemLanguage()].archivedLoadError)
       })
+    return () => {
+      active = false
+    }
+  }, [activeScreen, libraryReloadCounter])
+
+  useEffect(() => {
+    if (activeScreen !== 'ingredients' && activeScreen !== 'new-recipe') return
+    let active = true
+    Promise.all([
+      invoke<ArchivedUnit[]>('list_archived_units'),
+      invoke<ArchivedQualitativeAmountPreset[]>('list_archived_qualitative_amount_presets'),
+    ])
+      .then(([loadedUnits, loadedPresets]) => {
+        if (active) {
+          setArchivedUnits(loadedUnits)
+          setArchivedQualitativePresets(loadedPresets)
+        }
+      })
+      .catch(() => {})
     return () => {
       active = false
     }
@@ -884,8 +1100,11 @@ function App() {
     })
   }
 
-  async function createIngredient(name: string): Promise<Ingredient> {
-    const created = await invoke<Ingredient>('create_ingredient', { name })
+  async function createIngredient(
+    name: string,
+    defaultAmount: IngredientDefaultAmountInput | null = null,
+  ): Promise<Ingredient> {
+    const created = await invoke<Ingredient>('create_ingredient', { name, defaultAmount })
     setIngredients((current) =>
       [...current, created].sort((left, right) =>
         left.name.localeCompare(right.name, language, { sensitivity: 'base' }),
@@ -898,8 +1117,12 @@ function App() {
     event.preventDefault()
     setIngredientError(null)
     try {
-      await createIngredient(ingredientName)
+      await createIngredient(
+        ingredientName,
+        parseDefaultAmountSelection(ingredientDefault),
+      )
       setIngredientName('')
+      setIngredientDefault('')
     } catch {
       setIngredientError(text.saveIngredientError)
     }
@@ -915,6 +1138,16 @@ function App() {
         id: editingIngredientId,
         name: editingIngredientName,
       })
+      const nextDefault = parseDefaultAmountSelection(editingIngredientDefault)
+      const nextSelection = nextDefault
+        ? `${nextDefault.kind === 'unit' ? 'unit' : 'preset'}:${nextDefault.id}`
+        : ''
+      if (nextSelection !== defaultAmountSelection(renamed.defaultAmount)) {
+        renamed = await invoke<Ingredient>('set_ingredient_default_amount', {
+          id: editingIngredientId,
+          defaultAmount: nextDefault,
+        })
+      }
     } catch {
       setIngredientError(text.saveIngredientError)
       return
@@ -935,6 +1168,135 @@ function App() {
       setRecipes(loadedRecipes)
     } catch {
       setError(text.loadRecipesError)
+    }
+  }
+
+  async function createUnit(label: string): Promise<Unit> {
+    const created = await invoke<Unit>('create_unit', { label })
+    setUnits((current) => [...current, created])
+    return created
+  }
+
+  async function handleAddUnit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setUnitsError(null)
+    try {
+      await createUnit(unitName)
+      setUnitName('')
+    } catch {
+      setUnitsError(text.saveUnitError)
+    }
+  }
+
+  async function handleRenameUnit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (editingUnitId === null) return
+    setUnitsError(null)
+    try {
+      const renamed = await invoke<Unit>('rename_unit', {
+        id: editingUnitId,
+        label: editingUnitName,
+      })
+      setUnits((current) =>
+        current.map((unit) => unit.id === renamed.id ? renamed : unit),
+      )
+      setEditingUnitId(null)
+      await Promise.all([reloadRecipes(), reloadIngredients()])
+    } catch {
+      setUnitsError(text.saveUnitError)
+    }
+  }
+
+  async function archiveUnit(id: number) {
+    setUnitsError(null)
+    try {
+      await invoke('archive_unit', { id })
+      setUnits((current) => current.filter((unit) => unit.id !== id))
+      await Promise.all([reloadIngredients(), reloadArchivedCatalogs()])
+    } catch {
+      setUnitsError(text.archivedActionError)
+    }
+  }
+
+  async function createQualitativePreset(label: string): Promise<QualitativeAmountPreset> {
+    const created = await invoke<QualitativeAmountPreset>('create_qualitative_amount_preset', {
+      label,
+    })
+    setQualitativePresets((current) => [...current, created])
+    return created
+  }
+
+  async function handleAddQualitativePreset(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setUnitsError(null)
+    try {
+      await createQualitativePreset(presetName)
+      setPresetName('')
+    } catch {
+      setUnitsError(text.saveQualitativeAmountError)
+    }
+  }
+
+  async function handleRenameQualitativePreset(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (editingPresetId === null) return
+    setUnitsError(null)
+    try {
+      const renamed = await invoke<QualitativeAmountPreset>(
+        'rename_qualitative_amount_preset',
+        { id: editingPresetId, label: editingPresetName },
+      )
+      setQualitativePresets((current) =>
+        current.map((preset) => preset.id === renamed.id ? renamed : preset),
+      )
+      setEditingPresetId(null)
+      await reloadIngredients()
+    } catch {
+      setUnitsError(text.saveQualitativeAmountError)
+    }
+  }
+
+  async function archiveQualitativePreset(id: number) {
+    setUnitsError(null)
+    try {
+      await invoke('archive_qualitative_amount_preset', { id })
+      setQualitativePresets((current) => current.filter((preset) => preset.id !== id))
+      await Promise.all([reloadIngredients(), reloadArchivedCatalogs()])
+    } catch {
+      setUnitsError(text.archivedActionError)
+    }
+  }
+
+  async function reloadRecipes() {
+    try {
+      const loadedRecipes = await invoke<Recipe[]>('list_recipes', {
+        query: recipeSearch.trim() || null,
+      })
+      setRecipes(loadedRecipes)
+    } catch {
+      setError(text.loadRecipesError)
+    }
+  }
+
+  async function reloadIngredients() {
+    try {
+      const loadedIngredients = await invoke<Ingredient[]>('list_ingredients')
+      setIngredients(loadedIngredients)
+    } catch {
+      setError(text.loadIngredientsError)
+    }
+  }
+
+  async function reloadArchivedCatalogs() {
+    try {
+      const [loadedUnits, loadedPresets] = await Promise.all([
+        invoke<ArchivedUnit[]>('list_archived_units'),
+        invoke<ArchivedQualitativeAmountPreset[]>('list_archived_qualitative_amount_presets'),
+      ])
+      setArchivedUnits(loadedUnits)
+      setArchivedQualitativePresets(loadedPresets)
+    } catch {
+      setUnitsError(text.archivedLoadError)
     }
   }
 
@@ -1013,6 +1375,59 @@ function App() {
     }
   }
 
+  async function restoreUnit(item: ArchivedUnit) {
+    setArchivedError(null)
+    try {
+      const unit = await invoke<Unit>('restore_unit', { id: item.unit.id })
+      setArchivedUnits((current) => current.filter(({ unit: archived }) => archived.id !== unit.id))
+      setUnits((current) => [...current, unit])
+      await reloadIngredients()
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
+  async function deleteArchivedUnit(item: ArchivedUnit) {
+    if (item.referenceCount > 0 || !window.confirm(text.deleteArchivedConfirmation)) return
+    setArchivedError(null)
+    try {
+      await invoke('delete_archived_unit', { id: item.unit.id })
+      setArchivedUnits((current) => current.filter(({ unit }) => unit.id !== item.unit.id))
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
+  async function restoreQualitativePreset(item: ArchivedQualitativeAmountPreset) {
+    setArchivedError(null)
+    try {
+      const preset = await invoke<QualitativeAmountPreset>(
+        'restore_qualitative_amount_preset',
+        { id: item.preset.id },
+      )
+      setArchivedQualitativePresets((current) =>
+        current.filter(({ preset: archived }) => archived.id !== preset.id),
+      )
+      setQualitativePresets((current) => [...current, preset])
+      await reloadIngredients()
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
+  async function deleteArchivedQualitativePreset(item: ArchivedQualitativeAmountPreset) {
+    if (item.referenceCount > 0 || !window.confirm(text.deleteArchivedConfirmation)) return
+    setArchivedError(null)
+    try {
+      await invoke('delete_archived_qualitative_amount_preset', { id: item.preset.id })
+      setArchivedQualitativePresets((current) =>
+        current.filter(({ preset }) => preset.id !== item.preset.id),
+      )
+    } catch {
+      setArchivedError(text.archivedActionError)
+    }
+  }
+
   useEffect(() => {
     document.documentElement.lang = language
     document.documentElement.dataset.theme = theme
@@ -1048,7 +1463,7 @@ function App() {
             aria-current={activeScreen === 'ingredients' ? 'page' : undefined}
             onClick={() => setActiveScreen('ingredients')}
           >
-            {text.ingredients}
+            {text.ingredientsAndUnits}
           </button>
           <button
             type="button"
@@ -1218,6 +1633,9 @@ function App() {
                 </label>
                 <RecipeIngredientEditor
                   ingredients={ingredients}
+                  units={units}
+                  qualitativePresets={qualitativePresets}
+                  archivedQualitativePresets={archivedQualitativePresets}
                   lines={recipeDraft.ingredientLines}
                   text={text}
                   language={language}
@@ -1225,6 +1643,8 @@ function App() {
                     setRecipeDraft({ ...recipeDraft, ingredientLines })
                   }
                   onCreateIngredient={createIngredient}
+                  onCreateUnit={createUnit}
+                  onCreateQualitativePreset={createQualitativePreset}
                 />
                 {recipeError && <p className="recipe-error" role="alert">{recipeError}</p>}
                 <div className="recipe-form-actions">
@@ -1251,61 +1671,203 @@ function App() {
           <section aria-labelledby="page-title">
             <div className="page-heading">
               <p className="eyebrow">{language === 'fr' ? 'CATALOGUE' : 'CATALOG'}</p>
-              <h1 id="page-title">{text.ingredients}</h1>
+              <h1 id="page-title">{text.ingredientsAndUnits}</h1>
             </div>
             {archivedError && <p className="recipe-error" role="alert">{archivedError}</p>}
-            <div className="ingredient-toolbar">
-              <label className="ingredient-search">
-                <span className="sr-only">{text.searchIngredients}</span>
-                <input
-                  type="search"
-                  value={ingredientSearch}
-                  placeholder={text.searchIngredients}
-                  onChange={(event) => setIngredientSearch(event.target.value)}
-                />
-              </label>
-              <form className="ingredient-create-form" onSubmit={handleAddIngredient}>
-                <label>
-                  <span className="sr-only">{text.newIngredientName}</span>
-                  <input
-                    aria-label={text.newIngredientName}
-                    placeholder={text.newIngredientName}
-                    required
-                    value={ingredientName}
-                    onChange={(event) => setIngredientName(event.target.value)}
-                  />
-                </label>
-                <button type="submit" className="button button-primary">{text.addIngredient}</button>
-              </form>
+            <div className="catalog-tabs" role="tablist" aria-label={text.ingredientsAndUnits}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={ingredientTab === 'ingredients'}
+                className={ingredientTab === 'ingredients' ? 'catalog-tab active' : 'catalog-tab'}
+                onClick={() => setIngredientTab('ingredients')}
+              >
+                {text.ingredientsTab}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={ingredientTab === 'units'}
+                className={ingredientTab === 'units' ? 'catalog-tab active' : 'catalog-tab'}
+                onClick={() => setIngredientTab('units')}
+              >
+                {text.unitsTab}
+              </button>
             </div>
-            {ingredientError && <p className="recipe-error" role="alert">{ingredientError}</p>}
-            {ingredientSections.length === 0 ? (
-              <p className="empty-list-label">{text.noIngredientSearchResults}</p>
-            ) : (
-              <div className="ingredient-index-groups">
-                {ingredientSections.map(([letter, items]) => (
-                  <section className="ingredient-index-group" key={letter}>
-                    <h2 className="ingredient-index-letter">{letter} <span>{items.length}</span></h2>
-                    <ul className="ingredient-index-list">
-                      {items.map((ingredient) => (
-                        <li className="ingredient-index-row" key={ingredient.id}>
-                          {editingIngredientId === ingredient.id ? (
-                            <form className="ingredient-index-rename" onSubmit={handleRenameIngredient}>
-                              <label className="sr-only" htmlFor={`ingredient-name-${ingredient.id}`}>
-                                {text.ingredientName}
-                              </label>
+            {ingredientTab === 'ingredients' && (
+              <>
+                <div className="ingredient-toolbar">
+                  <label className="ingredient-search">
+                    <span className="sr-only">{text.searchIngredients}</span>
+                    <input
+                      type="search"
+                      value={ingredientSearch}
+                      placeholder={text.searchIngredients}
+                      onChange={(event) => setIngredientSearch(event.target.value)}
+                    />
+                  </label>
+                  <form className="ingredient-create-form" onSubmit={handleAddIngredient}>
+                    <label>
+                      <span className="sr-only">{text.newIngredientName}</span>
+                      <input
+                        aria-label={text.newIngredientName}
+                        placeholder={text.newIngredientName}
+                        required
+                        value={ingredientName}
+                        onChange={(event) => setIngredientName(event.target.value)}
+                      />
+                    </label>
+                    <DefaultAmountField
+                      id="new-ingredient-default"
+                      value={ingredientDefault}
+                      units={units}
+                      presets={qualitativePresets}
+                      archivedUnits={archivedUnits}
+                      archivedPresets={archivedQualitativePresets}
+                      text={text}
+                      language={language}
+                      onChange={setIngredientDefault}
+                    />
+                    <button type="submit" className="button button-primary">{text.addIngredient}</button>
+                  </form>
+                </div>
+                {ingredientError && <p className="recipe-error" role="alert">{ingredientError}</p>}
+                {ingredientSections.length === 0 ? (
+                  <p className="empty-list-label">{text.noIngredientSearchResults}</p>
+                ) : (
+                  <div className="ingredient-index-groups">
+                    {ingredientSections.map(([letter, items]) => (
+                      <section className="ingredient-index-group" key={letter}>
+                        <h2 className="ingredient-index-letter">{letter} <span>{items.length}</span></h2>
+                        <ul className="ingredient-index-list">
+                          {items.map((ingredient) => (
+                            <li className="ingredient-index-row" key={ingredient.id}>
+                              {editingIngredientId === ingredient.id ? (
+                                <form className="ingredient-index-rename" onSubmit={handleRenameIngredient}>
+                                  <label className="sr-only" htmlFor={`ingredient-name-${ingredient.id}`}>
+                                    {text.ingredientName}
+                                  </label>
+                                  <input
+                                    id={`ingredient-name-${ingredient.id}`}
+                                    required
+                                    autoFocus
+                                    value={editingIngredientName}
+                                    onChange={(event) => setEditingIngredientName(event.target.value)}
+                                  />
+                                  <DefaultAmountField
+                                    id={`ingredient-default-${ingredient.id}`}
+                                    value={editingIngredientDefault}
+                                    units={units}
+                                    presets={qualitativePresets}
+                                    archivedUnits={archivedUnits}
+                                    archivedPresets={archivedQualitativePresets}
+                                    text={text}
+                                    language={language}
+                                    onChange={setEditingIngredientDefault}
+                                  />
+                                  <button
+                                    type="submit"
+                                    className="icon-button"
+                                    aria-label={text.saveIngredient}
+                                    title={text.saveIngredient}
+                                  >
+                                    <CheckIcon />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-button"
+                                    aria-label={text.cancel}
+                                    title={text.cancel}
+                                    onClick={() => setEditingIngredientId(null)}
+                                  >
+                                    <CloseIcon />
+                                  </button>
+                                </form>
+                              ) : (
+                                <>
+                                  <span className="ingredient-index-name">{ingredient.name}</span>
+                                  {ingredient.defaultAmount && (
+                                    <span className="ingredient-index-default">
+                                      {defaultAmountLabel(ingredient.defaultAmount, language)}
+                                      {ingredient.defaultAmount.isArchived
+                                        && ` (${text.defaultAmountArchived})`}
+                                    </span>
+                                  )}
+                                  <span className="ingredient-index-actions">
+                                    <button
+                                      type="button"
+                                      className="icon-button"
+                                      aria-label={`${text.renameIngredient} ${ingredient.name}`}
+                                      title={text.renameIngredient}
+                                      onClick={() => {
+                                        setEditingIngredientId(ingredient.id)
+                                        setEditingIngredientName(ingredient.name)
+                                        setEditingIngredientDefault(
+                                          defaultAmountSelection(ingredient.defaultAmount),
+                                        )
+                                      }}
+                                    >
+                                      <RenameIcon />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="icon-button icon-button-danger"
+                                      aria-label={`${text.archive} ${ingredient.name}`}
+                                      title={text.archive}
+                                      onClick={() => archiveIngredient(ingredient.id)}
+                                    >
+                                      <ArchiveIcon />
+                                    </button>
+                                  </span>
+                                </>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+            {ingredientTab === 'units' && (
+              <div className="unit-manager">
+                {unitsError && <p className="recipe-error" role="alert">{unitsError}</p>}
+                <section aria-labelledby="count-units-heading">
+                  <h2 id="count-units-heading">{text.countUnitsHeading}</h2>
+                  <form className="ingredient-create-form" onSubmit={handleAddUnit}>
+                    <label>
+                      <span className="sr-only">{text.newUnitName}</span>
+                      <input
+                        aria-label={text.newUnitName}
+                        placeholder={text.newUnitName}
+                        required
+                        value={unitName}
+                        onChange={(event) => setUnitName(event.target.value)}
+                      />
+                    </label>
+                    <button type="submit" className="button button-primary">{text.addUnit}</button>
+                  </form>
+                  {units.length === 0 ? (
+                    <p className="empty-list-label">{text.noArchivedItems}</p>
+                  ) : (
+                    <ul className="ingredient-catalog">
+                      {units.map((unit) => (
+                        <li key={unit.id}>
+                          {editingUnitId === unit.id ? (
+                            <form className="ingredient-rename-form" onSubmit={handleRenameUnit}>
                               <input
-                                id={`ingredient-name-${ingredient.id}`}
+                                aria-label={text.renameUnit}
                                 required
                                 autoFocus
-                                value={editingIngredientName}
-                                onChange={(event) => setEditingIngredientName(event.target.value)}
+                                value={editingUnitName}
+                                onChange={(event) => setEditingUnitName(event.target.value)}
                               />
                               <button
                                 type="submit"
                                 className="icon-button"
-                                aria-label={text.saveIngredient}
-                                title={text.saveIngredient}
+                                aria-label={text.saveUnit}
+                                title={text.saveUnit}
                               >
                                 <CheckIcon />
                               </button>
@@ -1314,33 +1876,35 @@ function App() {
                                 className="icon-button"
                                 aria-label={text.cancel}
                                 title={text.cancel}
-                                onClick={() => setEditingIngredientId(null)}
+                                onClick={() => setEditingUnitId(null)}
                               >
                                 <CloseIcon />
                               </button>
                             </form>
                           ) : (
                             <>
-                              <span className="ingredient-index-name">{ingredient.name}</span>
+                              <span>{catalogUnitLabel(unit, language)}</span>
                               <span className="ingredient-index-actions">
-                                <button
-                                  type="button"
-                                  className="icon-button"
-                                  aria-label={`${text.renameIngredient} ${ingredient.name}`}
-                                  title={text.renameIngredient}
-                                  onClick={() => {
-                                    setEditingIngredientId(ingredient.id)
-                                    setEditingIngredientName(ingredient.name)
-                                  }}
-                                >
-                                  <RenameIcon />
-                                </button>
+                                {unit.origin === 'customCount' && (
+                                  <button
+                                    type="button"
+                                    className="icon-button"
+                                    aria-label={`${text.renameUnit} ${unit.label}`}
+                                    title={text.renameUnit}
+                                    onClick={() => {
+                                      setEditingUnitId(unit.id)
+                                      setEditingUnitName(unit.label)
+                                    }}
+                                  >
+                                    <RenameIcon />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   className="icon-button icon-button-danger"
-                                  aria-label={`${text.archive} ${ingredient.name}`}
+                                  aria-label={`${text.archive} ${unit.label}`}
                                   title={text.archive}
-                                  onClick={() => archiveIngredient(ingredient.id)}
+                                  onClick={() => archiveUnit(unit.id)}
                                 >
                                   <ArchiveIcon />
                                 </button>
@@ -1350,8 +1914,91 @@ function App() {
                         </li>
                       ))}
                     </ul>
-                  </section>
-                ))}
+                  )}
+                </section>
+                <section aria-labelledby="qualitative-amounts-heading">
+                  <h2 id="qualitative-amounts-heading">{text.qualitativeAmountsHeading}</h2>
+                  <form className="ingredient-create-form" onSubmit={handleAddQualitativePreset}>
+                    <label>
+                      <span className="sr-only">{text.newQualitativeAmountName}</span>
+                      <input
+                        aria-label={text.newQualitativeAmountName}
+                        placeholder={text.newQualitativeAmountName}
+                        required
+                        value={presetName}
+                        onChange={(event) => setPresetName(event.target.value)}
+                      />
+                    </label>
+                    <button type="submit" className="button button-primary">
+                      {text.addQualitativeAmount}
+                    </button>
+                  </form>
+                  {qualitativePresets.length === 0 ? (
+                    <p className="empty-list-label">{text.noArchivedItems}</p>
+                  ) : (
+                    <ul className="ingredient-catalog">
+                      {qualitativePresets.map((preset) => (
+                        <li key={preset.id}>
+                          {editingPresetId === preset.id ? (
+                            <form className="ingredient-rename-form" onSubmit={handleRenameQualitativePreset}>
+                              <input
+                                aria-label={text.renameIngredient}
+                                required
+                                autoFocus
+                                value={editingPresetName}
+                                onChange={(event) => setEditingPresetName(event.target.value)}
+                              />
+                              <button
+                                type="submit"
+                                className="icon-button"
+                                aria-label={text.saveQualitativeAmount}
+                                title={text.saveQualitativeAmount}
+                              >
+                                <CheckIcon />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-button"
+                                aria-label={text.cancel}
+                                title={text.cancel}
+                                onClick={() => setEditingPresetId(null)}
+                              >
+                                <CloseIcon />
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <span>{preset.label}</span>
+                              <span className="ingredient-index-actions">
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  aria-label={`${text.renameIngredient} ${preset.label}`}
+                                  title={text.renameIngredient}
+                                  onClick={() => {
+                                    setEditingPresetId(preset.id)
+                                    setEditingPresetName(preset.label)
+                                  }}
+                                >
+                                  <RenameIcon />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-button icon-button-danger"
+                                  aria-label={`${text.archive} ${preset.label}`}
+                                  title={text.archive}
+                                  onClick={() => archiveQualitativePreset(preset.id)}
+                                >
+                                  <ArchiveIcon />
+                                </button>
+                              </span>
+                            </>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
               </div>
             )}
           </section>
@@ -1420,6 +2067,70 @@ function App() {
                         aria-label={`${text.deletePermanently} ${item.ingredient.name}`}
                         disabled={item.referenceCount > 0}
                         onClick={() => deleteArchivedIngredient(item)}
+                      >
+                        {text.deletePermanently}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+            <section aria-labelledby="archived-units-heading">
+              <h2 id="archived-units-heading">{text.archiveUnits}</h2>
+              {archivedUnits.length === 0 ? (
+                <p>{text.noArchivedItems}</p>
+              ) : (
+                <ul className="ingredient-catalog">
+                  {archivedUnits.map((item) => (
+                    <li key={item.unit.id}>
+                      <span>{catalogUnitLabel(item.unit, language)}</span>
+                      {item.referenceCount > 0 && <span>{text.referencedItem}</span>}
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`${text.restore} ${item.unit.label}`}
+                        onClick={() => restoreUnit(item)}
+                      >
+                        {text.restore}
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`${text.deletePermanently} ${item.unit.label}`}
+                        disabled={item.referenceCount > 0}
+                        onClick={() => deleteArchivedUnit(item)}
+                      >
+                        {text.deletePermanently}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+            <section aria-labelledby="archived-qualitative-amounts-heading">
+              <h2 id="archived-qualitative-amounts-heading">{text.archiveQualitativeAmounts}</h2>
+              {archivedQualitativePresets.length === 0 ? (
+                <p>{text.noArchivedItems}</p>
+              ) : (
+                <ul className="ingredient-catalog">
+                  {archivedQualitativePresets.map((item) => (
+                    <li key={item.preset.id}>
+                      <span>{item.preset.label}</span>
+                      {item.referenceCount > 0 && <span>{text.referencedItem}</span>}
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`${text.restore} ${item.preset.label}`}
+                        onClick={() => restoreQualitativePreset(item)}
+                      >
+                        {text.restore}
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        aria-label={`${text.deletePermanently} ${item.preset.label}`}
+                        disabled={item.referenceCount > 0}
+                        onClick={() => deleteArchivedQualitativePreset(item)}
                       >
                         {text.deletePermanently}
                       </button>
@@ -2019,6 +2730,49 @@ function ingredientUnitLabel(unit: IngredientUnit, language: Language, quantity:
     return labels[unit.value] ?? unit.value
   }
   return unit.value
+}
+
+function catalogUnitLabel(unit: Unit, language: Language): string {
+  if (unit.origin === 'builtInCount') {
+    return countUnitLabels[language][unit.label] ?? unit.label
+  }
+  return unit.label
+}
+
+function sameCatalogLabel(left: string, right: string): boolean {
+  return left.trim().toLowerCase() === right.trim().toLowerCase()
+}
+
+function defaultAmountLabel(amount: IngredientDefaultAmount, language: Language): string {
+  if (amount.kind === 'unit' && amount.unit) {
+    return ingredientUnitLabel(amount.unit, language, '1')
+  }
+  return amount.qualitativeAmount ?? ''
+}
+
+function defaultAmountSelection(amount: IngredientDefaultAmount | null | undefined): string {
+  if (!amount) return ''
+  return amount.kind === 'unit' ? `unit:${amount.id}` : `preset:${amount.id}`
+}
+
+function parseDefaultAmountSelection(
+  selection: string,
+): IngredientDefaultAmountInput | null {
+  if (!selection) return null
+  const separator = selection.indexOf(':')
+  if (separator < 0) return null
+  const kind = selection.slice(0, separator)
+  const id = Number(selection.slice(separator + 1))
+  if (!Number.isInteger(id) || id <= 0) return null
+  if (kind === 'unit') return { kind: 'unit', id }
+  if (kind === 'preset') return { kind: 'qualitativePreset', id }
+  return null
+}
+
+function splitUnitSelection(selection: string): { kind: string; value: string } | null {
+  const separator = selection.indexOf(':')
+  if (separator < 0) return null
+  return { kind: selection.slice(0, separator), value: selection.slice(separator + 1) }
 }
 
 function localizeDecimal(value: string, language: Language): string {
@@ -2716,18 +3470,28 @@ function SelectMenu({
 
 function RecipeIngredientEditor({
   ingredients,
+  units,
+  qualitativePresets,
+  archivedQualitativePresets,
   lines,
   text,
   language,
   onLinesChange,
   onCreateIngredient,
+  onCreateUnit,
+  onCreateQualitativePreset,
 }: {
   ingredients: Ingredient[]
+  units: Unit[]
+  qualitativePresets: QualitativeAmountPreset[]
+  archivedQualitativePresets: ArchivedQualitativeAmountPreset[]
   lines: RecipeIngredientLineInput[]
   text: RecipeListText
   language: Language
   onLinesChange: (lines: RecipeIngredientLineInput[]) => void
   onCreateIngredient: (name: string) => Promise<Ingredient>
+  onCreateUnit: (label: string) => Promise<Unit>
+  onCreateQualitativePreset: (label: string) => Promise<QualitativeAmountPreset>
 }) {
   const [selectedIngredientId, setSelectedIngredientId] = useState('')
   const [ingredientQuery, setIngredientQuery] = useState('')
@@ -2737,7 +3501,9 @@ function RecipeIngredientEditor({
   const [quantity, setQuantity] = useState('')
   const [qualitativeAmount, setQualitativeAmount] = useState('')
   const [unitSelection, setUnitSelection] = useState('mass:g')
-  const [customUnit, setCustomUnit] = useState('')
+  const [presetSelection, setPresetSelection] = useState('custom')
+  const [newUnitLabel, setNewUnitLabel] = useState('')
+  const [newPresetLabel, setNewPresetLabel] = useState('')
   const [editingLineIndex, setEditingLineIndex] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -2748,6 +3514,7 @@ function RecipeIngredientEditor({
         id: editingLine.ingredientId,
         name: editingLine.ingredientName ?? '',
         isArchived: true,
+        defaultAmount: null,
       }
     : null
   const pickerIngredients = archivedEditingIngredient
@@ -2768,11 +3535,34 @@ function RecipeIngredientEditor({
   const ingredientPickerId = 'recipe-ingredient-picker'
   const ingredientListId = 'recipe-ingredient-options'
 
+  function applyDefaultAmount(ingredient: Ingredient) {
+    const defaultAmount = ingredient.defaultAmount
+    if (defaultAmount?.kind === 'unit' && defaultAmount.unit) {
+      setAmountType('numeric')
+      setUnitSelection(`${defaultAmount.unit.kind}:${defaultAmount.unit.value}`)
+      setPresetSelection('custom')
+      setQualitativeAmount('')
+      return
+    }
+    if (defaultAmount?.kind === 'qualitativePreset' && defaultAmount.qualitativeAmount) {
+      setAmountType('qualitative')
+      setQualitativeAmount(defaultAmount.qualitativeAmount)
+      setPresetSelection(`preset:${defaultAmount.id}`)
+      setUnitSelection('mass:g')
+      return
+    }
+    setAmountType('numeric')
+    setUnitSelection('mass:g')
+    setPresetSelection('custom')
+    setQualitativeAmount('')
+  }
+
   function chooseIngredient(ingredient: Ingredient) {
     setSelectedIngredientId(String(ingredient.id))
     setIngredientQuery(ingredient.name)
     setIsIngredientListOpen(false)
     setActiveIngredientIndex(-1)
+    applyDefaultAmount(ingredient)
   }
 
   function handleIngredientSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
@@ -2841,13 +3631,9 @@ function RecipeIngredientEditor({
         setError(text.quantityRequired)
         return
       }
-      const [kind, value] = unitSelection.split(':')
-      if (!isIngredientUnitKind(kind)) {
+      const parsedUnit = splitUnitSelection(unitSelection)
+      if (!parsedUnit || !isIngredientUnitKind(parsedUnit.kind) || !parsedUnit.value) {
         setError(text.unitRequired)
-        return
-      }
-      if (kind === 'customCount' && !customUnit.trim()) {
-        setError(text.customUnitRequired)
         return
       }
       const updatedLine = {
@@ -2855,8 +3641,8 @@ function RecipeIngredientEditor({
         quantity: quantity.trim(),
         qualitativeAmount: null,
         unit: {
-          kind,
-          value: kind === 'customCount' ? customUnit.trim() : value ?? '',
+          kind: parsedUnit.kind,
+          value: parsedUnit.value,
         },
       }
       updateLines(updatedLine)
@@ -2896,9 +3682,16 @@ function RecipeIngredientEditor({
     setAmountType(line.quantity === null ? 'qualitative' : 'numeric')
     setQuantity(line.quantity ?? '')
     setQualitativeAmount(line.qualitativeAmount ?? '')
-    if (line.unit) {
-      setUnitSelection(`${line.unit.kind}:${line.unit.kind === 'customCount' ? 'custom' : line.unit.value}`)
-      if (line.unit.kind === 'customCount') setCustomUnit(line.unit.value)
+    setNewUnitLabel('')
+    setNewPresetLabel('')
+    setUnitSelection(line.unit ? `${line.unit.kind}:${line.unit.value}` : 'mass:g')
+    if (line.qualitativeAmount) {
+      const matchingPreset = qualitativePresets.find(
+        (preset) => sameCatalogLabel(preset.label, line.qualitativeAmount ?? ''),
+      )
+      setPresetSelection(matchingPreset ? `preset:${matchingPreset.id}` : 'custom')
+    } else {
+      setPresetSelection('custom')
     }
   }
 
@@ -2913,18 +3706,118 @@ function RecipeIngredientEditor({
     setEditingLineIndex(null)
   }
 
+  const selectedUnit = splitUnitSelection(unitSelection)
+  const catalogUnitForSelection = selectedUnit
+    ? units.find(
+        (unit) => unit.origin === selectedUnit.kind && sameCatalogLabel(unit.label, selectedUnit.value),
+      )
+    : undefined
+  const effectiveUnitSelection = catalogUnitForSelection
+    ? `${catalogUnitForSelection.origin}:${catalogUnitForSelection.label}`
+    : unitSelection
+  const selectedUnitInCatalog = !selectedUnit
+    || selectedUnit.kind === 'mass'
+    || selectedUnit.kind === 'volume'
+    || catalogUnitForSelection !== undefined
+  const selectedCountUnit: IngredientUnit | null = selectedUnit
+    && isIngredientUnitKind(selectedUnit.kind)
+    ? { kind: selectedUnit.kind, value: selectedUnit.value }
+    : null
   const unitOptions: SelectMenuOption[] = [
     { value: 'mass:g', label: 'g', group: text.massUnits },
     { value: 'mass:kg', label: 'kg', group: text.massUnits },
     { value: 'volume:ml', label: 'ml', group: text.volumeUnits },
     { value: 'volume:l', label: 'L', group: text.volumeUnits },
-    ...Object.keys(countUnitLabels.en).map((code) => ({
-      value: `builtInCount:${code}`,
-      label: countUnitLabels[language][code],
+    ...units.map((unit) => ({
+      value: `${unit.origin}:${unit.label}`,
+      label: catalogUnitLabel(unit, language),
       group: text.countUnits,
     })),
-    { value: 'customCount', label: text.customCountUnit, group: text.countUnits },
+    ...(selectedCountUnit
+      && !selectedUnitInCatalog
+      && unitSelection !== 'new-unit'
+      ? [{
+          value: unitSelection,
+          label: `${ingredientUnitLabel(selectedCountUnit, language, editingLine?.quantity)} (${text.defaultAmountArchived})`,
+          group: text.countUnits,
+        }]
+      : []),
+    { value: 'new-unit', label: text.newUnit, group: text.countUnits },
   ]
+  const selectedPresetId = presetSelection.startsWith('preset:')
+    ? Number(presetSelection.slice('preset:'.length))
+    : null
+  const selectedArchivedPreset = selectedPresetId === null
+    ? undefined
+    : archivedQualitativePresets.find(({ preset }) => preset.id === selectedPresetId)?.preset
+  const presetChoices = selectedArchivedPreset
+    ? [...qualitativePresets, selectedArchivedPreset]
+    : qualitativePresets
+  const presetOptions: SelectMenuOption[] = [
+    { value: 'custom', label: text.qualitativePresetFreeText },
+    ...presetChoices.map((preset) => ({
+      value: `preset:${preset.id}`,
+      label: preset.isArchived
+        ? `${preset.label} (${text.defaultAmountArchived})`
+        : preset.label,
+      group: text.qualitativeAmountsHeading,
+    })),
+    {
+      value: 'new-preset',
+      label: text.newQualitativeAmount,
+      group: text.qualitativeAmountsHeading,
+    },
+  ]
+
+  function selectUnit(value: string) {
+    setUnitSelection(value)
+    setNewUnitLabel('')
+  }
+
+  async function createUnitFromEditor() {
+    const label = newUnitLabel.trim()
+    if (!label) {
+      setError(text.unitNameRequired)
+      return
+    }
+    try {
+      const unit = await onCreateUnit(label)
+      setUnitSelection(`${unit.origin}:${unit.label}`)
+      setNewUnitLabel('')
+      setError(null)
+    } catch {
+      setError(text.saveUnitError)
+    }
+  }
+
+  function selectPreset(value: string) {
+    setPresetSelection(value)
+    setNewPresetLabel('')
+    if (value.startsWith('preset:')) {
+      const id = Number(value.slice('preset:'.length))
+      const preset = presetChoices.find((candidate) => candidate.id === id)
+      if (preset) setQualitativeAmount(preset.label)
+    } else if (value === 'custom') {
+      setQualitativeAmount('')
+    }
+  }
+
+  async function createPresetFromEditor() {
+    const label = newPresetLabel.trim()
+    if (!label) {
+      setError(text.qualitativeRequired)
+      return
+    }
+    try {
+      const preset = await onCreateQualitativePreset(label)
+      setPresetSelection(`preset:${preset.id}`)
+      setQualitativeAmount(preset.label)
+      setNewPresetLabel('')
+      setError(null)
+    } catch {
+      setError(text.saveQualitativeAmountError)
+    }
+  }
 
   return (
     <section className="ingredient-line-editor" aria-labelledby="ingredient-lines-heading">
@@ -2939,6 +3832,7 @@ function RecipeIngredientEditor({
               id: line.ingredientId,
               name: line.ingredientName ?? '',
               isArchived: line.ingredientArchived ?? false,
+              defaultAmount: null,
             },
           }
           return (
@@ -3078,26 +3972,70 @@ function RecipeIngredientEditor({
             <SelectMenu
               id="ingredient-unit"
               label={text.unit}
-              value={unitSelection}
+              value={effectiveUnitSelection}
               options={unitOptions}
-              onChange={setUnitSelection}
+              onChange={selectUnit}
             />
-            {unitSelection === 'customCount' && (
-              <label>
-                <span>{text.customCountUnit}</span>
-                <input value={customUnit} onChange={(event) => setCustomUnit(event.target.value)} />
-              </label>
+            {unitSelection === 'new-unit' && (
+              <div className="ingredient-inline-create">
+                <label>
+                  <span>{text.unit}</span>
+                  <input
+                    aria-label={text.newUnitName}
+                    value={newUnitLabel}
+                    onChange={(event) => setNewUnitLabel(event.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  onClick={createUnitFromEditor}
+                >
+                  {text.addUnit}
+                </button>
+              </div>
             )}
           </div>
         ) : (
-          <label>
-            <span>{text.qualitativeAmount}</span>
-            <input
-              aria-label={text.qualitativeAmount}
-              value={qualitativeAmount}
-              onChange={(event) => setQualitativeAmount(event.target.value)}
+          <div className="ingredient-qualitative-fields">
+            <SelectMenu
+              id="ingredient-qualitative-preset"
+              label={text.qualitativePreset}
+              value={presetSelection}
+              options={presetOptions}
+              onChange={selectPreset}
             />
-          </label>
+            <label>
+              <span>{text.qualitativeAmount}</span>
+              <input
+                aria-label={text.qualitativeAmount}
+                value={qualitativeAmount}
+                onChange={(event) => {
+                  setQualitativeAmount(event.target.value)
+                  setPresetSelection('custom')
+                }}
+              />
+            </label>
+            {presetSelection === 'new-preset' && (
+              <div className="ingredient-inline-create">
+                <label>
+                  <span>{text.newQualitativeAmountName}</span>
+                  <input
+                    aria-label={text.newQualitativeAmountName}
+                    value={newPresetLabel}
+                    onChange={(event) => setNewPresetLabel(event.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  onClick={createPresetFromEditor}
+                >
+                  {text.addQualitativeAmount}
+                </button>
+              </div>
+            )}
+          </div>
         )}
         {error && <p className="recipe-error" role="alert">{error}</p>}
         <button type="button" className="button button-secondary" onClick={addLine}>
