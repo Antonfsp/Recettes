@@ -3,6 +3,7 @@ use printpdf::*;
 use rusqlite::backup::Backup;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 use tauri::{Manager, State};
@@ -3732,6 +3733,192 @@ fn export_event_pdf_to_connection(
     pdf::write_event(&document, template, output_path)
 }
 
+fn handout_recipe_ingredient(
+    line: &RecipeIngredientLine,
+    recipe_yield: i64,
+    servings: i64,
+    language: &str,
+) -> Result<pdf::PdfIngredient, String> {
+    if let Some(qualitative) = &line.qualitative_amount {
+        return Ok(pdf::PdfIngredient {
+            name: line.ingredient.name.clone(),
+            quantity: None,
+            unit: None,
+            qualitative: Some(qualitative.clone()),
+        });
+    }
+    let Some(raw_quantity) = &line.quantity else {
+        return Ok(pdf::PdfIngredient {
+            name: line.ingredient.name.clone(),
+            quantity: None,
+            unit: None,
+            qualitative: None,
+        });
+    };
+
+    let (numerator, denominator) = exact_scaled_fraction(raw_quantity, recipe_yield, servings)?;
+    let (display_raw, display_unit) = match line.unit.as_ref() {
+        None => (format_exact_fraction(numerator, denominator)?, None),
+        Some(unit) => match unit.kind {
+            IngredientUnitKind::Mass | IngredientUnitKind::Volume => {
+                let factor: i128 = if matches!(unit.value.as_str(), "kg" | "l") {
+                    1000
+                } else {
+                    1
+                };
+                let base_numerator = numerator
+                    .checked_mul(factor)
+                    .ok_or("Scaled ingredient quantity is too large.")?;
+                let (small_unit, large_unit) = match unit.kind {
+                    IngredientUnitKind::Mass => ("g", "kg"),
+                    _ => ("ml", "l"),
+                };
+                let (amount, normalized_unit_value) = format_shopping_mass_volume(
+                    base_numerator,
+                    denominator,
+                    small_unit,
+                    large_unit,
+                )?;
+                let normalized_unit = IngredientUnit {
+                    kind: unit.kind,
+                    value: normalized_unit_value,
+                };
+                (
+                    amount.clone(),
+                    Some(pdf_unit_label(&normalized_unit, language, &amount)),
+                )
+            }
+            IngredientUnitKind::BuiltInCount | IngredientUnitKind::CustomCount => {
+                let rounded = format_half_units(rounded_count_half_units(numerator, denominator)?);
+                let label = pdf_unit_label(unit, language, &rounded);
+                (rounded, Some(label))
+            }
+        },
+    };
+
+    Ok(pdf::PdfIngredient {
+        name: line.ingredient.name.clone(),
+        quantity: Some(pdf_decimal(&display_raw, language)),
+        unit: display_unit,
+        qualitative: None,
+    })
+}
+
+#[tauri::command]
+fn export_event_recipes_sheet_pdf(
+    event_id: i64,
+    recipe_ids: Vec<i64>,
+    servings: i64,
+    language: String,
+    output_path: String,
+    store: State<'_, EventStore>,
+    settings: State<'_, SettingsStore>,
+) -> Result<(), String> {
+    let template = settings.load()?.export_template;
+    let connection = store.connection().map_err(|error| error.to_string())?;
+
+    export_event_recipes_sheet_pdf_to_connection(
+        &connection,
+        event_id,
+        &recipe_ids,
+        servings,
+        &language,
+        &output_path,
+        template,
+    )
+}
+
+fn export_event_recipes_sheet_pdf_to_connection(
+    connection: &Connection,
+    event_id: i64,
+    recipe_ids: &[i64],
+    servings: i64,
+    language: &str,
+    output_path: &str,
+    template: ExportTemplate,
+) -> Result<(), String> {
+    if servings <= 0 {
+        return Err("Enter a positive whole-number serving count.".into());
+    }
+    if recipe_ids.is_empty() {
+        return Err("Select at least one Recipe to export.".into());
+    }
+
+    let event = EventStore::load(connection, event_id)?;
+    let selected_set: HashSet<i64> = recipe_ids.iter().copied().collect();
+    let mut seen_recipe_ids = HashSet::new();
+    let mut ordered_recipe_ids = Vec::new();
+
+    for service in &event.meal_services {
+        for course in &service.courses {
+            for entry in &course.entries {
+                if seen_recipe_ids.insert(entry.recipe_id)
+                    && selected_set.contains(&entry.recipe_id)
+                {
+                    ordered_recipe_ids.push(entry.recipe_id);
+                }
+            }
+        }
+    }
+
+    if ordered_recipe_ids.len() != selected_set.len() {
+        return Err("One or more selected Recipes do not belong to this Event.".into());
+    }
+
+    let french = language == "fr";
+    let servings_word = match (french, servings == 1) {
+        (true, true) => "couvert",
+        (true, false) => "couverts",
+        (false, true) => "serving",
+        (false, false) => "servings",
+    };
+    let servings_summary = format!("{servings} {servings_word}");
+    let ingredients_heading = if french {
+        "Ingrédients"
+    } else {
+        "Ingredients"
+    };
+    let preparation_heading = if french {
+        "Préparation"
+    } else {
+        "Preparation"
+    };
+
+    let mut cards = Vec::with_capacity(ordered_recipe_ids.len());
+    for recipe_id in ordered_recipe_ids {
+        let recipe = RecipeStore::load(connection, recipe_id)?;
+        let recipe_yield = recipe.recipe_yield.ok_or("This Recipe is incomplete.")?;
+        if recipe_yield <= 0 || recipe.ingredient_lines.is_empty() {
+            return Err("This Recipe is incomplete.".into());
+        }
+        let ingredients = recipe
+            .ingredient_lines
+            .iter()
+            .map(|line| handout_recipe_ingredient(line, recipe_yield, servings, language))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        cards.push(pdf::RecipeSheetCard {
+            title: recipe.title,
+            servings_display: servings_summary.clone(),
+            prep_display: recipe.prep_time_minutes.map(format_minutes),
+            cook_display: recipe.cook_time_minutes.map(format_minutes),
+            ingredients_heading: ingredients_heading.to_string(),
+            preparation_heading: preparation_heading.to_string(),
+            ingredients,
+            steps: recipe.steps,
+        });
+    }
+
+    let document = pdf::EventRecipesSheetDocument {
+        language: language.to_string(),
+        event_name: event.name,
+        servings_summary,
+        cards,
+    };
+
+    pdf::write_event_recipes_sheet(&document, template, output_path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -3788,7 +3975,8 @@ pub fn run() {
             delete_event,
             export_recipe_pdf,
             export_event_recipe_pdf,
-            export_event_pdf
+            export_event_pdf,
+            export_event_recipes_sheet_pdf
         ])
         .run(tauri::generate_context!())
         .expect("error while running Recettes");
@@ -6435,5 +6623,744 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Basil cake", "Garden soup", "Summer pasta"]
         );
+    }
+
+    #[test]
+    fn exports_event_recipes_sheet_pdf_scaled_to_fixed_servings_without_private_fields() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
+        let egg = recipe_store.create_ingredient("Egg").expect("create Egg");
+        let brioche = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Brioche".into(),
+                description: Some("PRIVATE DESCRIPTION".into()),
+                recipe_yield: Some(4),
+                prep_time_minutes: Some(15),
+                cook_time_minutes: Some(30),
+                steps: vec!["Mix flour and eggs.".into(), "Bake until golden.".into()],
+                tags: vec!["PRIVATE TAG".into()],
+                ingredient_lines: vec![
+                    numeric_ingredient_line(flour.id, "400", IngredientUnitKind::Mass, "g"),
+                    numeric_ingredient_line(egg.id, "2", IngredientUnitKind::BuiltInCount, "piece"),
+                ],
+            })
+            .expect("save Brioche");
+
+        let event = event_store
+            .save(EventInput {
+                id: None,
+                name: "Spring Workshop".into(),
+                guest_count: 40,
+                meal_services: vec![MealServiceInput {
+                    id: None,
+                    name: "Morning Service".into(),
+                    date_time: None,
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Pastry Course".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![EventRecipeEntryInput {
+                            id: None,
+                            recipe_id: brioche.id,
+                            guest_count: None,
+                            position: 0,
+                        }],
+                    }],
+                }],
+            })
+            .expect("save Event");
+
+        let output_path = temporary_directory.path().join("handout.pdf");
+        let connection = recipe_store.connection().expect("open test database");
+        export_event_recipes_sheet_pdf_to_connection(
+            &connection,
+            event.id,
+            &[brioche.id],
+            6,
+            "en",
+            output_path.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
+        )
+        .expect("export Event recipes sheet PDF");
+
+        let pdf = std::fs::read(output_path).expect("read PDF");
+        let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
+            .expect("parse exported PDF");
+        assert_eq!(parsed.pages.len(), 1);
+        let text = parsed
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Spring Workshop"));
+        assert!(text.contains("6 servings"));
+        assert!(text.contains("Page 1 / 1"));
+        assert!(text.contains("Brioche"));
+        assert!(text.contains("15 min"));
+        assert!(text.contains("30 min"));
+        assert!(text.contains("Flour"));
+        assert!(text.contains("600 g"));
+        assert!(text.contains("Egg"));
+        assert!(text.contains("3 pieces"));
+        assert!(text.contains("Mix flour and eggs."));
+        assert!(text.contains("Bake until golden."));
+        assert!(!text.contains("40"));
+        assert!(!text.contains("PRIVATE DESCRIPTION"));
+        assert!(!text.contains("PRIVATE TAG"));
+        assert!(!text.contains("Morning Service"));
+        assert!(!text.contains("Pastry Course"));
+        assert!(!text.contains("Shopping"));
+        assert!(!text.contains("Subtotal"));
+    }
+
+    #[test]
+    fn exports_event_recipes_sheet_pdf_dedupes_orders_rounds_normalizes_and_localizes() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store
+            .create_ingredient("Farine")
+            .expect("create Farine");
+        let sugar = recipe_store
+            .create_ingredient("Sucre")
+            .expect("create Sucre");
+        let butter = recipe_store
+            .create_ingredient("Beurre")
+            .expect("create Beurre");
+        let garlic = recipe_store.create_ingredient("Ail").expect("create Ail");
+        let salt = recipe_store.create_ingredient("Sel").expect("create Sel");
+
+        let recipe_a = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Pâte levée".into(),
+                description: None,
+                recipe_yield: Some(40),
+                prep_time_minutes: Some(20),
+                cook_time_minutes: None,
+                steps: vec!["Pétrir longuement.".into()],
+                tags: vec![],
+                ingredient_lines: vec![
+                    numeric_ingredient_line(flour.id, "2", IngredientUnitKind::Mass, "kg"),
+                    numeric_ingredient_line(sugar.id, "0.5", IngredientUnitKind::Mass, "kg"),
+                    numeric_ingredient_line(butter.id, "10", IngredientUnitKind::Mass, "kg"),
+                    numeric_ingredient_line(
+                        garlic.id,
+                        "1",
+                        IngredientUnitKind::BuiltInCount,
+                        "clove",
+                    ),
+                    numeric_ingredient_line(
+                        garlic.id,
+                        "3",
+                        IngredientUnitKind::CustomCount,
+                        "pinch",
+                    ),
+                    RecipeIngredientLineInput {
+                        ingredient_id: salt.id,
+                        quantity: None,
+                        qualitative_amount: Some("au goût".into()),
+                        unit: None,
+                    },
+                ],
+            })
+            .expect("save Recipe A");
+        let recipe_b = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Garniture exclue".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec!["Ne pas inclure.".into()],
+                tags: vec![],
+                ingredient_lines: vec![numeric_ingredient_line(
+                    salt.id,
+                    "10",
+                    IngredientUnitKind::Mass,
+                    "g",
+                )],
+            })
+            .expect("save Recipe B");
+        let recipe_c = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Compote archivée".into(),
+                description: None,
+                recipe_yield: Some(10),
+                prep_time_minutes: None,
+                cook_time_minutes: Some(15),
+                steps: vec!["Cuire à feu doux.".into()],
+                tags: vec![],
+                ingredient_lines: vec![numeric_ingredient_line(
+                    sugar.id,
+                    "1.5",
+                    IngredientUnitKind::Volume,
+                    "l",
+                )],
+            })
+            .expect("save Recipe C");
+
+        let event = event_store
+            .save(EventInput {
+                id: None,
+                name: "Atelier d’automne".into(),
+                guest_count: 40,
+                meal_services: vec![
+                    MealServiceInput {
+                        id: None,
+                        name: "Déjeuner".into(),
+                        date_time: None,
+                        guest_count: None,
+                        position: 0,
+                        courses: vec![
+                            CourseInput {
+                                id: None,
+                                name: "Entrée".into(),
+                                guest_count: None,
+                                position: 0,
+                                entries: vec![EventRecipeEntryInput {
+                                    id: None,
+                                    recipe_id: recipe_a.id,
+                                    guest_count: None,
+                                    position: 0,
+                                }],
+                            },
+                            CourseInput {
+                                id: None,
+                                name: "Accompagnement".into(),
+                                guest_count: None,
+                                position: 1,
+                                entries: vec![EventRecipeEntryInput {
+                                    id: None,
+                                    recipe_id: recipe_b.id,
+                                    guest_count: None,
+                                    position: 0,
+                                }],
+                            },
+                        ],
+                    },
+                    MealServiceInput {
+                        id: None,
+                        name: "Goûter".into(),
+                        date_time: None,
+                        guest_count: None,
+                        position: 1,
+                        courses: vec![CourseInput {
+                            id: None,
+                            name: "Desserts".into(),
+                            guest_count: None,
+                            position: 0,
+                            entries: vec![
+                                EventRecipeEntryInput {
+                                    id: None,
+                                    recipe_id: recipe_a.id,
+                                    guest_count: None,
+                                    position: 0,
+                                },
+                                EventRecipeEntryInput {
+                                    id: None,
+                                    recipe_id: recipe_c.id,
+                                    guest_count: None,
+                                    position: 1,
+                                },
+                            ],
+                        }],
+                    },
+                ],
+            })
+            .expect("save Event");
+
+        recipe_store
+            .archive_ingredient(flour.id)
+            .expect("archive Farine");
+        recipe_store
+            .archive_recipe(recipe_c.id)
+            .expect("archive Recipe C");
+
+        let output_path = temporary_directory.path().join("handout-fr.pdf");
+        let connection = recipe_store.connection().expect("open test database");
+        // Pass IDs in reverse order to verify Event first-appearance order governs output.
+        export_event_recipes_sheet_pdf_to_connection(
+            &connection,
+            event.id,
+            &[recipe_c.id, recipe_a.id],
+            6,
+            "fr",
+            output_path.to_string_lossy().as_ref(),
+            ExportTemplate::KitchenSheet,
+        )
+        .expect("export French KitchenSheet Event recipes sheet PDF");
+
+        let pdf = std::fs::read(output_path).expect("read PDF");
+        let parsed = PdfDocument::parse(&pdf, &PdfParseOptions::default(), &mut Vec::new())
+            .expect("parse exported PDF");
+        assert_eq!(parsed.pages.len(), 1);
+        let text = parsed
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(text.contains("Atelier d’automne"));
+        assert!(text.contains("6 couverts"));
+        assert!(text.contains("Page 1 / 1"));
+        assert!(text.contains("INGRÉDIENTS"));
+        assert!(text.contains("PRÉPARATION"));
+        assert_eq!(text.matches("Pâte levée").count(), 1);
+        assert!(text.contains("Compote archivée"));
+        assert!(!text.contains("Garniture exclue"));
+        assert!(text.find("Pâte levée").unwrap() < text.find("Compote archivée").unwrap());
+        assert!(text.contains("300 g"));
+        assert!(text.contains("80 g"));
+        assert!(text.contains("1,5 kg"));
+        assert!(text.contains("0,5 gousse"));
+        assert!(text.contains("0,5 pinch"));
+        assert!(text.contains("au goût"));
+        assert!(text.contains("900 ml"));
+    }
+
+    fn card_boxes_mm(page: &PdfPage) -> Vec<(f32, f32)> {
+        page.ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::DrawRectangle { rectangle } => {
+                    let x_mm = rectangle.x.0 / 2.834_645_7;
+                    let w_mm = rectangle.width.0 / 2.834_645_7;
+                    let h_mm = rectangle.height.0 / 2.834_645_7;
+                    if w_mm > 50.0 && h_mm > 20.0 {
+                        Some((x_mm, w_mm))
+                    } else {
+                        None
+                    }
+                }
+                Op::DrawPolygon { polygon } => {
+                    let points: Vec<(f32, f32)> = polygon
+                        .rings
+                        .iter()
+                        .flat_map(|ring| ring.points.iter())
+                        .map(|point| (point.p.x.0 / 2.834_645_7, point.p.y.0 / 2.834_645_7))
+                        .collect();
+                    if points.len() < 4 {
+                        return None;
+                    }
+                    let min_x = points.iter().map(|(x, _)| *x).fold(f32::INFINITY, f32::min);
+                    let max_x = points
+                        .iter()
+                        .map(|(x, _)| *x)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let min_y = points.iter().map(|(_, y)| *y).fold(f32::INFINITY, f32::min);
+                    let max_y = points
+                        .iter()
+                        .map(|(_, y)| *y)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let w_mm = max_x - min_x;
+                    let h_mm = max_y - min_y;
+                    if w_mm > 50.0 && h_mm > 20.0 {
+                        Some((min_x, w_mm))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn exports_event_recipes_sheet_pdf_adapts_layouts_across_recipe_counts() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let flour = recipe_store
+            .create_ingredient("Flour")
+            .expect("create Flour");
+        let mut recipe_ids = Vec::new();
+        for index in 1..=13 {
+            let recipe = recipe_store
+                .save(RecipeInput {
+                    id: None,
+                    title: format!("Dish {index:02}"),
+                    description: None,
+                    recipe_yield: Some(4),
+                    prep_time_minutes: None,
+                    cook_time_minutes: None,
+                    steps: vec![format!("Cook dish {index:02}.")],
+                    tags: vec![],
+                    ingredient_lines: vec![numeric_ingredient_line(
+                        flour.id,
+                        "100",
+                        IngredientUnitKind::Mass,
+                        "g",
+                    )],
+                })
+                .expect("save dish");
+            recipe_ids.push(recipe.id);
+        }
+
+        let entries: Vec<EventRecipeEntryInput> = recipe_ids
+            .iter()
+            .enumerate()
+            .map(|(position, recipe_id)| EventRecipeEntryInput {
+                id: None,
+                recipe_id: *recipe_id,
+                guest_count: None,
+                position,
+            })
+            .collect();
+
+        let event = event_store
+            .save(EventInput {
+                id: None,
+                name: "Big Tasting".into(),
+                guest_count: 20,
+                meal_services: vec![MealServiceInput {
+                    id: None,
+                    name: "Main Service".into(),
+                    date_time: None,
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Tasting".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries,
+                    }],
+                }],
+            })
+            .expect("save Event");
+
+        let connection = recipe_store.connection().expect("open test database");
+
+        // (recipe count, expected page count)
+        for (recipe_count, expected_pages) in
+            [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 2), (12, 2), (13, 3)]
+        {
+            let output_path = temporary_directory
+                .path()
+                .join(format!("sheet-{recipe_count}.pdf"));
+            export_event_recipes_sheet_pdf_to_connection(
+                &connection,
+                event.id,
+                &recipe_ids[..recipe_count],
+                6,
+                "en",
+                output_path.to_string_lossy().as_ref(),
+                ExportTemplate::Cookbook,
+            )
+            .expect("export sheet");
+            let parsed = PdfDocument::parse(
+                &std::fs::read(output_path).expect("read sheet"),
+                &PdfParseOptions::default(),
+                &mut Vec::new(),
+            )
+            .expect("parse sheet");
+            assert_eq!(
+                parsed.pages.len(),
+                expected_pages,
+                "{recipe_count} recipes"
+            );
+
+            let page_texts = parsed.extract_text();
+            for (page_index, page_text) in page_texts.iter().enumerate() {
+                assert!(
+                    page_text.join("\n").contains(&format!(
+                        "Page {} / {}",
+                        page_index + 1,
+                        expected_pages
+                    )),
+                    "{recipe_count} recipes"
+                );
+            }
+            let all_text = page_texts.concat().join("\n");
+            let mut previous_position = 0;
+            for index in 1..=recipe_count {
+                let needle = format!("Dish {index:02}");
+                let position = all_text.find(&needle).expect("recipe title");
+                assert!(position >= previous_position, "{needle} out of order");
+                previous_position = position;
+            }
+
+            let boxes = card_boxes_mm(&parsed.pages[0]);
+            let full_width = |boxes: &[(f32, f32)]| {
+                boxes.iter().all(|(x, width)| *x < 20.0 && *width > 150.0)
+            };
+            let col1_count = |boxes: &[(f32, f32)]| {
+                boxes.iter().filter(|(x, _)| *x < 50.0).count()
+            };
+            let col2_count = |boxes: &[(f32, f32)]| {
+                boxes.iter().filter(|(x, _)| *x > 100.0).count()
+            };
+            match recipe_count {
+                1 | 2 | 3 => {
+                    assert_eq!(boxes.len(), recipe_count);
+                    assert!(full_width(&boxes), "{recipe_count} recipes stack full width");
+                }
+                4 => {
+                    assert_eq!(boxes.len(), 4);
+                    assert_eq!(col1_count(&boxes), 2);
+                    assert_eq!(col2_count(&boxes), 2);
+                }
+                5 => {
+                    assert_eq!(boxes.len(), 5);
+                    assert_eq!(col1_count(&boxes), 2);
+                    assert_eq!(col2_count(&boxes), 3);
+                }
+                6 => {
+                    assert_eq!(boxes.len(), 6);
+                    assert_eq!(col1_count(&boxes), 3);
+                    assert_eq!(col2_count(&boxes), 3);
+                }
+                7 => {
+                    assert_eq!(boxes.len(), 6);
+                    let second_page_boxes = card_boxes_mm(&parsed.pages[1]);
+                    assert_eq!(second_page_boxes.len(), 1);
+                    assert!(full_width(&second_page_boxes));
+                }
+                12 => {
+                    assert_eq!(boxes.len(), 6);
+                    assert_eq!(card_boxes_mm(&parsed.pages[1]).len(), 6);
+                }
+                13 => {
+                    assert_eq!(boxes.len(), 6);
+                    assert_eq!(card_boxes_mm(&parsed.pages[1]).len(), 6);
+                    let last_page_boxes = card_boxes_mm(&parsed.pages[2]);
+                    assert_eq!(last_page_boxes.len(), 1);
+                    assert!(full_width(&last_page_boxes));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn exports_event_recipes_sheet_pdf_handles_overflow_expansion_and_errors() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("settings.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let mut ingredients = Vec::new();
+        for index in 1..=12 {
+            ingredients.push(
+                recipe_store
+                    .create_ingredient(&format!("Ingredient {index:02}"))
+                    .expect("create ingredient"),
+            );
+        }
+
+        let long_recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Elaborate Terrine".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: Some(45),
+                cook_time_minutes: Some(90),
+                steps: (1..=14)
+                    .map(|step| format!("Perform detailed preparation step {step:02} carefully until smooth and glossy."))
+                    .collect(),
+                tags: vec![],
+                ingredient_lines: ingredients
+                    .iter()
+                    .map(|ingredient| {
+                        numeric_ingredient_line(ingredient.id, "50", IngredientUnitKind::Mass, "g")
+                    })
+                    .collect(),
+            })
+            .expect("save long recipe");
+
+        let mut short_ids = Vec::new();
+        for index in 1..=3 {
+            let recipe = recipe_store
+                .save(RecipeInput {
+                    id: None,
+                    title: format!("Quick Side {index}"),
+                    description: None,
+                    recipe_yield: Some(4),
+                    prep_time_minutes: None,
+                    cook_time_minutes: None,
+                    steps: vec![format!("Serve Quick Side {index}.")],
+                    tags: vec![],
+                    ingredient_lines: vec![numeric_ingredient_line(
+                        ingredients[0].id,
+                        "100",
+                        IngredientUnitKind::Mass,
+                        "g",
+                    )],
+                })
+                .expect("save quick side");
+            short_ids.push(recipe.id);
+        }
+
+        let mega_recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Impossible Feast".into(),
+                description: None,
+                recipe_yield: Some(4),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: (1..=95)
+                    .map(|step| format!("Endless instruction number {step:02} with plenty of extra culinary detail so it cannot fit on one page."))
+                    .collect(),
+                tags: vec![],
+                ingredient_lines: vec![numeric_ingredient_line(
+                    ingredients[0].id,
+                    "200",
+                    IngredientUnitKind::Mass,
+                    "g",
+                )],
+            })
+            .expect("save mega recipe");
+
+        let mut all_entries = vec![EventRecipeEntryInput {
+            id: None,
+            recipe_id: long_recipe.id,
+            guest_count: None,
+            position: 0,
+        }];
+        for (offset, id) in short_ids.iter().enumerate() {
+            all_entries.push(EventRecipeEntryInput {
+                id: None,
+                recipe_id: *id,
+                guest_count: None,
+                position: offset + 1,
+            });
+        }
+        all_entries.push(EventRecipeEntryInput {
+            id: None,
+            recipe_id: mega_recipe.id,
+            guest_count: None,
+            position: short_ids.len() + 1,
+        });
+
+        let event = event_store
+            .save(EventInput {
+                id: None,
+                name: "Masterclass".into(),
+                guest_count: 16,
+                meal_services: vec![MealServiceInput {
+                    id: None,
+                    name: "Session".into(),
+                    date_time: None,
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Menu".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: all_entries,
+                    }],
+                }],
+            })
+            .expect("save Event");
+
+        let connection = recipe_store.connection().expect("open test database");
+
+        // Long recipe expands cleanly and preserves all 14 steps + all 4 selected recipes.
+        let mut expanded_ids = vec![long_recipe.id];
+        expanded_ids.extend_from_slice(&short_ids);
+        let out_expanded = temporary_directory.path().join("expanded.pdf");
+        export_event_recipes_sheet_pdf_to_connection(
+            &connection,
+            event.id,
+            &expanded_ids,
+            6,
+            "en",
+            out_expanded.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
+        )
+        .expect("export sheet with long recipe");
+        let parsed = PdfDocument::parse(
+            &std::fs::read(out_expanded).expect("read expanded"),
+            &PdfParseOptions::default(),
+            &mut Vec::new(),
+        )
+        .expect("parse expanded");
+        let full_text = parsed
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(full_text.contains("Elaborate Terrine"));
+        assert!(full_text.contains("step 14"));
+        for index in 1..=3 {
+            assert!(full_text.contains(&format!("Quick Side {index}")));
+        }
+
+        // Mega recipe fails with an error naming the recipe.
+        let out_mega = temporary_directory.path().join("mega.pdf");
+        let mega_error = export_event_recipes_sheet_pdf_to_connection(
+            &connection,
+            event.id,
+            &[mega_recipe.id],
+            6,
+            "en",
+            out_mega.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
+        )
+        .expect_err("reject mega recipe");
+        assert!(mega_error.contains("Impossible Feast"));
+
+        // Invalid inputs fail cleanly.
+        assert!(export_event_recipes_sheet_pdf_to_connection(
+            &connection,
+            event.id,
+            &[long_recipe.id],
+            0,
+            "en",
+            out_mega.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
+        )
+        .is_err());
+        assert!(export_event_recipes_sheet_pdf_to_connection(
+            &connection,
+            event.id,
+            &[],
+            6,
+            "en",
+            out_mega.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
+        )
+        .is_err());
+        assert!(export_event_recipes_sheet_pdf_to_connection(
+            &connection,
+            event.id,
+            &[999_999],
+            6,
+            "en",
+            out_mega.to_string_lossy().as_ref(),
+            ExportTemplate::Cookbook,
+        )
+        .is_err());
     }
 }

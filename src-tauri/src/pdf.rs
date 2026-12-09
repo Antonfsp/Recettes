@@ -81,6 +81,24 @@ pub(crate) struct EventDocument {
     pub footer_note: String,
 }
 
+pub(crate) struct RecipeSheetCard {
+    pub title: String,
+    pub servings_display: String,
+    pub prep_display: Option<String>,
+    pub cook_display: Option<String>,
+    pub ingredients_heading: String,
+    pub preparation_heading: String,
+    pub ingredients: Vec<PdfIngredient>,
+    pub steps: Vec<String>,
+}
+
+pub(crate) struct EventRecipesSheetDocument {
+    pub language: String,
+    pub event_name: String,
+    pub servings_summary: String,
+    pub cards: Vec<RecipeSheetCard>,
+}
+
 pub(crate) fn write_recipe(
     document: &RecipeDocument,
     template: ExportTemplate,
@@ -101,6 +119,22 @@ pub(crate) fn write_event(
         ExportTemplate::Cookbook => render_cookbook_event(canvas, document),
         ExportTemplate::KitchenSheet => render_kitchen_sheet_event(canvas, document),
     })
+}
+
+pub(crate) fn write_event_recipes_sheet(
+    document: &EventRecipesSheetDocument,
+    template: ExportTemplate,
+    output_path: &str,
+) -> Result<(), String> {
+    let mut pdf_doc = PdfDocument::new(&document.event_name);
+    let fonts = Fonts::load(&mut pdf_doc)?;
+    let mut canvas = Canvas::new(&fonts);
+    render_event_recipes_sheet(&mut canvas, document, template)?;
+    let pages = canvas.finish();
+    let pdf_bytes = pdf_doc
+        .with_pages(pages)
+        .save(&PdfSaveOptions::default(), &mut Vec::new());
+    std::fs::write(output_path, pdf_bytes).map_err(|error| error.to_string())
 }
 
 fn save_pdf(
@@ -1857,4 +1891,726 @@ fn draw_kitchen_shopping_group(
         canvas.hline(x, x + width, y - row_height, dotted_kitchen(), 0.5);
         y -= row_height;
     }
+}
+
+#[derive(Clone, Copy)]
+struct SheetStyle {
+    margin_x: f32,
+    top: f32,
+    bottom: f32,
+    header_face: FaceKind,
+    title_face: FaceKind,
+    label_face: FaceKind,
+    body_face: FaceKind,
+    amount_face: FaceKind,
+    is_kitchen: bool,
+}
+
+impl SheetStyle {
+    fn from_template(template: ExportTemplate) -> Self {
+        match template {
+            ExportTemplate::Cookbook => Self {
+                margin_x: 14.0,
+                top: 283.0,
+                bottom: 12.0,
+                header_face: FaceKind::Sans,
+                title_face: FaceKind::Serif,
+                label_face: FaceKind::SansBold,
+                body_face: FaceKind::Serif,
+                amount_face: FaceKind::Serif,
+                is_kitchen: false,
+            },
+            ExportTemplate::KitchenSheet => Self {
+                margin_x: 12.0,
+                top: 285.0,
+                bottom: 12.0,
+                header_face: FaceKind::Mono,
+                title_face: FaceKind::SansBold,
+                label_face: FaceKind::Mono,
+                body_face: FaceKind::Sans,
+                amount_face: FaceKind::Mono,
+                is_kitchen: true,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CardDensity {
+    title_pt: f32,
+    meta_pt: f32,
+    heading_pt: f32,
+    body_pt: f32,
+    line_factor: f32,
+    padding: f32,
+    row_gap: f32,
+}
+
+const SHEET_DENSITIES: [CardDensity; 4] = [
+    CardDensity {
+        title_pt: 11.5,
+        meta_pt: 7.5,
+        heading_pt: 7.5,
+        body_pt: 8.2,
+        line_factor: 1.32,
+        padding: 3.2,
+        row_gap: 1.3,
+    },
+    CardDensity {
+        title_pt: 10.5,
+        meta_pt: 7.0,
+        heading_pt: 7.0,
+        body_pt: 7.5,
+        line_factor: 1.25,
+        padding: 2.6,
+        row_gap: 1.0,
+    },
+    CardDensity {
+        title_pt: 9.8,
+        meta_pt: 6.7,
+        heading_pt: 6.7,
+        body_pt: 7.0,
+        line_factor: 1.2,
+        padding: 2.2,
+        row_gap: 0.8,
+    },
+    CardDensity {
+        title_pt: 9.2,
+        meta_pt: 6.5,
+        heading_pt: 6.5,
+        body_pt: 6.5,
+        line_factor: 1.15,
+        padding: 1.8,
+        row_gap: 0.6,
+    },
+];
+
+fn pt_mm(pt: f32) -> f32 {
+    pt * 0.352_777_8
+}
+
+/// Widths of the Ingredients (left) and preparation steps (right) columns
+/// inside a card rendered side by side.
+fn split_widths(inner_width: f32) -> (f32, f32, f32) {
+    let gap = 5.0;
+    let left_width = (inner_width - gap) * 0.44;
+    (gap, left_width, inner_width - gap - left_width)
+}
+
+fn card_meta_line(card: &RecipeSheetCard, language: &str) -> String {
+    let mut parts = vec![card.servings_display.clone()];
+    if let Some(prep) = &card.prep_display {
+        parts.push(format!("{} {prep}", tr(language, "Prep", "Préparation")));
+    }
+    if let Some(cook) = &card.cook_display {
+        parts.push(format!("{} {cook}", tr(language, "Cook", "Cuisson")));
+    }
+    parts.join(" · ")
+}
+
+fn card_ingredients_height(
+    canvas: &Canvas,
+    card: &RecipeSheetCard,
+    style: SheetStyle,
+    width: f32,
+    density: CardDensity,
+) -> f32 {
+    let line_height = pt_mm(density.body_pt * density.line_factor);
+    let mut height = 0.0;
+    for ingredient in &card.ingredients {
+        let amount = ingredient.amount();
+        let amount_width = canvas.text_width(style.amount_face, &amount, density.body_pt);
+        let name_width = if amount.is_empty() {
+            width
+        } else {
+            (width - amount_width - 2.5).max(16.0)
+        };
+        let lines = canvas.wrap(style.body_face, &ingredient.name, name_width, density.body_pt);
+        height += lines.len() as f32 * line_height + density.row_gap;
+    }
+    height
+}
+
+fn card_steps_height(
+    canvas: &Canvas,
+    card: &RecipeSheetCard,
+    style: SheetStyle,
+    width: f32,
+    density: CardDensity,
+) -> f32 {
+    let line_height = pt_mm(density.body_pt * density.line_factor);
+    let prefix_width = canvas.text_width(style.label_face, "99. ", density.body_pt);
+    let text_width = (width - prefix_width).max(16.0);
+    card.steps
+        .iter()
+        .map(|step| {
+            let lines = canvas.wrap(style.body_face, step, text_width, density.body_pt);
+            lines.len() as f32 * line_height + density.row_gap
+        })
+        .sum()
+}
+
+fn measure_card_height(
+    canvas: &Canvas,
+    card: &RecipeSheetCard,
+    language: &str,
+    style: SheetStyle,
+    width: f32,
+    density: CardDensity,
+    split_columns: bool,
+) -> f32 {
+    let inner_width = width - density.padding * 2.0;
+    let title_line = pt_mm(density.title_pt * 1.15);
+    let meta_line = pt_mm(density.meta_pt * 1.25);
+    let heading_line = pt_mm(density.heading_pt * 1.35);
+
+    let title_lines = canvas.wrap(style.title_face, &card.title, inner_width, density.title_pt);
+    let meta_lines = canvas.wrap(
+        style.label_face,
+        &card_meta_line(card, language),
+        inner_width,
+        density.meta_pt,
+    );
+
+    let mut height = density.padding * 2.0
+        + title_lines.len() as f32 * title_line
+        + 0.8
+        + meta_lines.len() as f32 * meta_line
+        + 2.2;
+
+    if split_columns && !card.ingredients.is_empty() && !card.steps.is_empty() {
+        let (_, left_width, right_width) = split_widths(inner_width);
+        let ing_h = card_ingredients_height(canvas, card, style, left_width, density);
+        let step_h = card_steps_height(canvas, card, style, right_width, density);
+        height += heading_line + 1.5 + ing_h.max(step_h);
+    } else {
+        if !card.ingredients.is_empty() {
+            height += heading_line
+                + 1.2
+                + card_ingredients_height(canvas, card, style, inner_width, density)
+                + 1.2;
+        }
+        if !card.steps.is_empty() {
+            height += heading_line
+                + 1.2
+                + card_steps_height(canvas, card, style, inner_width, density);
+        }
+    }
+    height
+}
+
+fn fit_card_density(
+    canvas: &Canvas,
+    card: &RecipeSheetCard,
+    language: &str,
+    style: SheetStyle,
+    width: f32,
+    max_height: f32,
+    split_columns: bool,
+) -> Option<(CardDensity, f32)> {
+    for density in SHEET_DENSITIES {
+        let measured =
+            measure_card_height(canvas, card, language, style, width, density, split_columns);
+        if measured <= max_height {
+            return Some((density, measured));
+        }
+    }
+    None
+}
+
+fn draw_card_ingredients(
+    canvas: &mut Canvas,
+    card: &RecipeSheetCard,
+    style: SheetStyle,
+    x: f32,
+    width: f32,
+    mut y: f32,
+    density: CardDensity,
+) -> f32 {
+    let line_height = pt_mm(density.body_pt * density.line_factor);
+    let amount_color = if style.is_kitchen {
+        ink()
+    } else {
+        accent_dark()
+    };
+    for ingredient in &card.ingredients {
+        let amount = ingredient.amount();
+        let amount_width = canvas.text_width(style.amount_face, &amount, density.body_pt);
+        let name_width = if amount.is_empty() {
+            width
+        } else {
+            (width - amount_width - 2.5).max(16.0)
+        };
+        let lines = canvas.wrap(style.body_face, &ingredient.name, name_width, density.body_pt);
+        let baseline = y - pt_mm(density.body_pt) * 0.78;
+        let mut line_y = baseline;
+        for line in &lines {
+            canvas.text(style.body_face, x, line_y, density.body_pt, ink(), line);
+            line_y -= line_height;
+        }
+        if !amount.is_empty() {
+            canvas.text_right(
+                style.amount_face,
+                &amount,
+                x + width,
+                baseline,
+                density.body_pt,
+                amount_color.clone(),
+            );
+        }
+        y -= lines.len() as f32 * line_height + density.row_gap;
+        canvas.dashed_hline(
+            x,
+            x + width,
+            y + density.row_gap * 0.35,
+            if style.is_kitchen {
+                dotted_kitchen()
+            } else {
+                dotted_cookbook()
+            },
+            0.4,
+            if style.is_kitchen {
+                None
+            } else {
+                Some(LineDashPattern::new(0.0, &[0.5, 1.2]))
+            },
+        );
+    }
+    y
+}
+
+fn draw_card_steps(
+    canvas: &mut Canvas,
+    card: &RecipeSheetCard,
+    style: SheetStyle,
+    x: f32,
+    width: f32,
+    mut y: f32,
+    density: CardDensity,
+) -> f32 {
+    let line_height = pt_mm(density.body_pt * density.line_factor);
+    let prefix_width = canvas.text_width(style.label_face, "99. ", density.body_pt);
+    let text_width = (width - prefix_width).max(16.0);
+    for (index, step) in card.steps.iter().enumerate() {
+        let lines = canvas.wrap(style.body_face, step, text_width, density.body_pt);
+        let baseline = y - pt_mm(density.body_pt) * 0.78;
+        canvas.text(
+            style.label_face,
+            x,
+            baseline,
+            density.body_pt,
+            accent(),
+            &format!("{}.", index + 1),
+        );
+        let mut line_y = baseline;
+        for line in &lines {
+            canvas.text(
+                style.body_face,
+                x + prefix_width,
+                line_y,
+                density.body_pt,
+                ink(),
+                line,
+            );
+            line_y -= line_height;
+        }
+        y -= lines.len() as f32 * line_height + density.row_gap;
+    }
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sheet_card(
+    canvas: &mut Canvas,
+    card: &RecipeSheetCard,
+    language: &str,
+    style: SheetStyle,
+    x: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    density: CardDensity,
+    split_columns: bool,
+) {
+    let border_color = if style.is_kitchen {
+        ink()
+    } else {
+        line_color()
+    };
+    let border_thickness = if style.is_kitchen { 0.9 } else { 0.65 };
+    canvas.rect(
+        x,
+        top - height,
+        width,
+        height,
+        border_color.clone(),
+        border_thickness,
+        false,
+        None,
+    );
+
+    let inner_x = x + density.padding;
+    let inner_width = width - density.padding * 2.0;
+    let mut y = top - density.padding;
+
+    let title_line = pt_mm(density.title_pt * 1.15);
+    for line in canvas.wrap(style.title_face, &card.title, inner_width, density.title_pt) {
+        let baseline = y - pt_mm(density.title_pt) * 0.78;
+        canvas.text(style.title_face, inner_x, baseline, density.title_pt, ink(), &line);
+        y -= title_line;
+    }
+    y -= 0.8;
+
+    let meta_line = pt_mm(density.meta_pt * 1.25);
+    for line in canvas.wrap(
+        style.label_face,
+        &card_meta_line(card, language),
+        inner_width,
+        density.meta_pt,
+    ) {
+        let baseline = y - pt_mm(density.meta_pt) * 0.78;
+        canvas.text(
+            style.label_face,
+            inner_x,
+            baseline,
+            density.meta_pt,
+            muted(),
+            &line,
+        );
+        y -= meta_line;
+    }
+    y -= 0.8;
+    canvas.hline(inner_x, inner_x + inner_width, y, border_color.clone(), 0.5);
+    y -= 1.4;
+
+    let heading_line = pt_mm(density.heading_pt * 1.35);
+    if split_columns && !card.ingredients.is_empty() && !card.steps.is_empty() {
+        let (gap, left_width, right_width) = split_widths(inner_width);
+        let right_x = inner_x + left_width + gap;
+        let heading_baseline = y - pt_mm(density.heading_pt) * 0.78;
+        canvas.text(
+            style.label_face,
+            inner_x,
+            heading_baseline,
+            density.heading_pt,
+            accent(),
+            &card.ingredients_heading.to_uppercase(),
+        );
+        canvas.text(
+            style.label_face,
+            right_x,
+            heading_baseline,
+            density.heading_pt,
+            accent(),
+            &card.preparation_heading.to_uppercase(),
+        );
+        let body_y = y - heading_line - 1.0;
+        draw_card_ingredients(canvas, card, style, inner_x, left_width, body_y, density);
+        draw_card_steps(canvas, card, style, right_x, right_width, body_y, density);
+    } else {
+        if !card.ingredients.is_empty() {
+            let heading_baseline = y - pt_mm(density.heading_pt) * 0.78;
+            canvas.text(
+                style.label_face,
+                inner_x,
+                heading_baseline,
+                density.heading_pt,
+                accent(),
+                &card.ingredients_heading.to_uppercase(),
+            );
+            y -= heading_line + 0.6;
+            y = draw_card_ingredients(canvas, card, style, inner_x, inner_width, y, density);
+            y -= 0.6;
+        }
+        if !card.steps.is_empty() {
+            let heading_baseline = y - pt_mm(density.heading_pt) * 0.78;
+            canvas.text(
+                style.label_face,
+                inner_x,
+                heading_baseline,
+                density.heading_pt,
+                accent(),
+                &card.preparation_heading.to_uppercase(),
+            );
+            y -= heading_line + 0.6;
+            draw_card_steps(canvas, card, style, inner_x, inner_width, y, density);
+        }
+    }
+}
+
+struct PlannedCard<'a> {
+    card: &'a RecipeSheetCard,
+    x: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    density: CardDensity,
+    split_columns: bool,
+}
+
+fn pack_column<'a>(
+    canvas: &Canvas,
+    cards: &'a [RecipeSheetCard],
+    language: &str,
+    style: SheetStyle,
+    x: f32,
+    body_top: f32,
+    body_height: f32,
+    width: f32,
+    target_count: usize,
+    split_columns: bool,
+) -> Vec<PlannedCard<'a>> {
+    let row_gap = 4.0;
+    let nominal_slot = (body_height - row_gap * target_count.saturating_sub(1) as f32)
+        / target_count.max(1) as f32;
+    let mut planned = Vec::new();
+    let mut y = body_top;
+    let bottom_limit = body_top - body_height;
+
+    for card in cards.iter().take(target_count) {
+        let remaining_height = y - bottom_limit;
+        if remaining_height <= 0.0 {
+            break;
+        }
+        let slot_height = nominal_slot.min(remaining_height);
+        let fitted = fit_card_density(
+            canvas,
+            card,
+            language,
+            style,
+            width,
+            slot_height,
+            split_columns,
+        )
+        .map(|(density, _)| (density, slot_height))
+        .or_else(|| {
+            fit_card_density(
+                canvas,
+                card,
+                language,
+                style,
+                width,
+                remaining_height,
+                split_columns,
+            )
+            .map(|(density, measured)| {
+                (density, measured.max(nominal_slot).min(remaining_height))
+            })
+        });
+        let Some((density, height)) = fitted else {
+            break;
+        };
+        planned.push(PlannedCard {
+            card,
+            x,
+            top: y,
+            width,
+            height,
+            density,
+            split_columns,
+        });
+        y -= height + row_gap;
+    }
+    planned
+}
+
+fn render_event_recipes_sheet(
+    canvas: &mut Canvas,
+    document: &EventRecipesSheetDocument,
+    template: ExportTemplate,
+) -> Result<(), String> {
+    let style = SheetStyle::from_template(template);
+    canvas.start(style.top, style.bottom);
+
+    let left = style.margin_x;
+    let right = PAGE_WIDTH_MM - style.margin_x;
+    let usable_width = right - left;
+    let header_height = 8.5;
+    let body_top = style.top - header_height;
+    let body_height = body_top - style.bottom;
+    let col_gap = 5.0;
+    let col_width = (usable_width - col_gap) / 2.0;
+
+    let mut pages: Vec<Vec<PlannedCard<'_>>> = Vec::new();
+    let mut index = 0;
+
+    while index < document.cards.len() {
+        let remaining = &document.cards[index..];
+        let candidate_count = remaining.len().min(6);
+
+        let mut planned = if candidate_count >= 4 {
+            let col1 = pack_column(
+                canvas,
+                remaining,
+                &document.language,
+                style,
+                left,
+                body_top,
+                body_height,
+                col_width,
+                candidate_count / 2,
+                false,
+            );
+            if col1.is_empty() {
+                Vec::new()
+            } else {
+                let after_col1 = &remaining[col1.len()..];
+                let col2_target = (candidate_count - col1.len()).min(3);
+                let col2 = pack_column(
+                    canvas,
+                    after_col1,
+                    &document.language,
+                    style,
+                    left + col_width + col_gap,
+                    body_top,
+                    body_height,
+                    col_width,
+                    col2_target,
+                    false,
+                );
+                let mut page_cards = col1;
+                page_cards.extend(col2);
+                page_cards
+            }
+        } else {
+            pack_column(
+                canvas,
+                remaining,
+                &document.language,
+                style,
+                left,
+                body_top,
+                body_height,
+                usable_width,
+                candidate_count,
+                false,
+            )
+        };
+
+        if planned.is_empty() {
+            // The first Recipe does not fit a full-width stacked row: a lone
+            // side-by-side card is the last chance before failing.
+            planned = pack_column(
+                canvas,
+                remaining,
+                &document.language,
+                style,
+                left,
+                body_top,
+                body_height,
+                usable_width,
+                1,
+                true,
+            );
+            if planned.is_empty() {
+                return Err(format!(
+                    "Recipe \"{}\" is too long to fit on a single page column.",
+                    remaining[0].title
+                ));
+            }
+        } else if planned.len() == 1 {
+            // k = 1: prefer Ingredients and steps side by side when they fit,
+            // otherwise fall back to the full-width stacked card.
+            let split = pack_column(
+                canvas,
+                remaining,
+                &document.language,
+                style,
+                left,
+                body_top,
+                body_height,
+                usable_width,
+                1,
+                true,
+            );
+            if !split.is_empty() {
+                planned = split;
+            } else if candidate_count >= 4 {
+                // The lone card was packed at half width; reflow it full width.
+                planned = pack_column(
+                    canvas,
+                    remaining,
+                    &document.language,
+                    style,
+                    left,
+                    body_top,
+                    body_height,
+                    usable_width,
+                    1,
+                    false,
+                );
+            }
+        } else if planned.len() <= 3 {
+            // Overflow may leave fewer than four Recipes on a two-column page;
+            // reflow them as a single full-width stack.
+            let stacked = pack_column(
+                canvas,
+                remaining,
+                &document.language,
+                style,
+                left,
+                body_top,
+                body_height,
+                usable_width,
+                planned.len(),
+                false,
+            );
+            if !stacked.is_empty() {
+                planned = stacked;
+            }
+        }
+
+        index += planned.len();
+        pages.push(planned);
+    }
+
+    let total_pages = pages.len().max(1);
+    let header_left = format!("{} · {}", document.event_name, document.servings_summary);
+    for (page_index, page_cards) in pages.iter().enumerate() {
+        if page_index > 0 {
+            canvas.page_break();
+        }
+        let header_right = format!("Page {} / {}", page_index + 1, total_pages);
+        let header_y = style.top - 2.0;
+        canvas.text(
+            style.header_face,
+            left,
+            header_y,
+            8.2,
+            ink(),
+            &header_left,
+        );
+        canvas.text_right(
+            style.header_face,
+            &header_right,
+            right,
+            header_y,
+            8.2,
+            muted(),
+        );
+        canvas.hline(
+            left,
+            right,
+            style.top - 5.2,
+            if style.is_kitchen { ink() } else { line_color() },
+            if style.is_kitchen { 1.1 } else { 0.7 },
+        );
+
+        for planned in page_cards {
+            draw_sheet_card(
+                canvas,
+                planned.card,
+                &document.language,
+                style,
+                planned.x,
+                planned.top,
+                planned.width,
+                planned.height,
+                planned.density,
+                planned.split_columns,
+            );
+        }
+    }
+
+    Ok(())
 }

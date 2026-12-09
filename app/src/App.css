@@ -616,6 +616,28 @@
   border-top: 1px solid var(--border);
 }
 
+.recipe-sheet-recipes {
+  display: grid;
+  gap: 8px;
+  margin: 18px 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.recipe-sheet-recipes legend {
+  margin-bottom: 8px;
+  color: var(--text-strong);
+  font-family: var(--serif);
+  font-size: 18px;
+}
+
+.recipe-sheet-recipes label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
 .recipe-no-results {
   margin: 0;
   padding: 24px;

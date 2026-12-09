@@ -977,6 +977,10 @@ function installTauriSettingsBridge() {
       return undefined
     }
 
+    if (command === 'export_event_recipes_sheet_pdf') {
+      return undefined
+    }
+
     throw new Error(`Unexpected Tauri command: ${command}`)
   }) as typeof invoke)
 }
@@ -1618,6 +1622,115 @@ describe('first-run experience', () => {
       outputPath: '/tmp/recipe.pdf',
     })
     expect(screen.queryByText(/PDF exported to/)).not.toBeInTheDocument()
+  })
+
+  it('disables Recipe sheet export for an empty Event and defaults the dialog to 6 servings with unique Recipes checked', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+      INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Bread', 4), (2, 'Cake', 8);
+      INSERT INTO recipe_ingredient_lines
+        (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value) VALUES
+        (1, 0, 1, '1', 'mass', 'kg'),
+        (2, 0, 1, '500', 'mass', 'g');
+      INSERT INTO events (id, name, guest_count) VALUES (1, 'Empty dinner', 8), (2, 'Summer dinner', 8);
+      INSERT INTO meal_services (id, event_id, name, guest_count, position) VALUES
+        (1, 1, 'Dinner', NULL, 0),
+        (2, 2, 'Dinner', NULL, 0);
+      INSERT INTO courses (id, meal_service_id, name, guest_count, position) VALUES
+        (1, 1, 'Main', NULL, 0),
+        (2, 2, 'Main', NULL, 0);
+      INSERT INTO event_recipe_entries (id, course_id, recipe_id, guest_count, position) VALUES
+        (1, 2, 2, NULL, 0),
+        (2, 2, 1, NULL, 1),
+        (3, 2, 2, NULL, 2);
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+
+    const emptyCard = (await screen.findByRole('heading', { name: 'Empty dinner' })).closest('article')!
+    expect(within(emptyCard).getByRole('button', { name: 'Export Recipe Sheet' })).toBeDisabled()
+
+    const card = screen.getByRole('heading', { name: 'Summer dinner' }).closest('article')!
+    await user.click(within(card).getByRole('button', { name: 'Export Recipe Sheet' }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Export Recipe Sheet' })
+    expect(within(dialog).getByRole('spinbutton', { name: 'Servings' })).toHaveValue(6)
+    const checkboxes = within(dialog).getAllByRole('checkbox')
+    expect(checkboxes).toHaveLength(2)
+    expect(checkboxes[0]).toBeChecked()
+    expect(checkboxes[1]).toBeChecked()
+    expect(within(dialog).getByText('Cake')).toBeVisible()
+    expect(within(dialog).getByText('Bread')).toBeVisible()
+  })
+
+  it('validates Recipe sheet input, exports the exact payload, and shows backend errors inline', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO ingredients (id, name) VALUES (1, 'Flour');
+      INSERT INTO recipes (id, title, recipe_yield) VALUES (1, 'Bread', 4), (2, 'Cake', 8);
+      INSERT INTO recipe_ingredient_lines
+        (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value) VALUES
+        (1, 0, 1, '1', 'mass', 'kg'),
+        (2, 0, 1, '500', 'mass', 'g');
+      INSERT INTO events (id, name, guest_count) VALUES (1, 'Summer dinner', 8);
+      INSERT INTO meal_services (id, event_id, name, guest_count, position) VALUES
+        (1, 1, 'Dinner', NULL, 0);
+      INSERT INTO courses (id, meal_service_id, name, guest_count, position) VALUES
+        (1, 1, 'Main', NULL, 0);
+      INSERT INTO event_recipe_entries (id, course_id, recipe_id, guest_count, position) VALUES
+        (1, 1, 1, NULL, 0),
+        (2, 1, 2, NULL, 1);
+    `)
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    await user.click(screen.getByRole('button', { name: 'Events' }))
+    const card = (await screen.findByRole('heading', { name: 'Summer dinner' })).closest('article')!
+    await user.click(within(card).getByRole('button', { name: 'Export Recipe Sheet' }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Export Recipe Sheet' })
+    const servings = within(dialog).getByRole('spinbutton', { name: 'Servings' })
+    const exportButton = within(dialog).getByRole('button', { name: 'Export' })
+
+    await user.clear(servings)
+    expect(within(dialog).getByText('Enter a positive whole-number serving count.')).toBeVisible()
+    expect(exportButton).toBeDisabled()
+
+    await user.type(servings, '2.5')
+    expect(exportButton).toBeDisabled()
+    await user.clear(servings)
+    await user.type(servings, '10')
+    expect(exportButton).toBeEnabled()
+
+    const [bread, cake] = within(dialog).getAllByRole('checkbox')
+    await user.click(cake)
+    expect(cake).not.toBeChecked()
+    expect(bread).toBeChecked()
+
+    vi.mocked(invoke).mockImplementationOnce(async (command: string) => {
+      if (command !== 'export_event_recipes_sheet_pdf') return undefined
+      throw new Error('Recipe is incomplete.')
+    })
+    await user.click(exportButton)
+    expect(await within(dialog).findByRole('alert'))
+      .toHaveTextContent('The Recipe sheet could not be exported. Recipe is incomplete.')
+    expect(dialog).toBeVisible()
+
+    vi.mocked(save).mockResolvedValueOnce('/tmp/handout.pdf')
+    await user.click(exportButton)
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(invoke).toHaveBeenCalledWith('export_event_recipes_sheet_pdf', {
+      eventId: 1,
+      recipeIds: [1],
+      servings: 10,
+      language: 'en',
+      outputPath: '/tmp/handout.pdf',
+    })
   })
 
   it('searches Events by any name in the Event block and retains the whole matching Event', async () => {

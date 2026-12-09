@@ -354,6 +354,14 @@ const copy = {
     moveRecipeUp: 'Move recipe up',
     moveRecipeDown: 'Move recipe down',
     exportEventPdf: 'Export Event PDF',
+    exportRecipeSheet: 'Export Recipe Sheet',
+    recipeSheetTitle: 'Export Recipe Sheet',
+    recipeSheetServings: 'Servings',
+    recipeSheetServingsRequired: 'Enter a positive whole-number serving count.',
+    recipeSheetRecipes: 'Recipes to include',
+    recipeSheetNoRecipesSelected: 'Select at least one Recipe.',
+    recipeSheetExport: 'Export',
+    recipeSheetError: 'The Recipe sheet could not be exported.',
     noEligibleRecipes: 'Complete a Recipe before adding it to an Event.',
     saveEvent: 'Save Event',
     deleteEvent: 'Delete Event',
@@ -532,6 +540,14 @@ const copy = {
     moveRecipeUp: 'Monter la recette',
     moveRecipeDown: 'Descendre la recette',
     exportEventPdf: 'Exporter l’événement en PDF',
+    exportRecipeSheet: 'Exporter la feuille de recettes',
+    recipeSheetTitle: 'Exporter la feuille de recettes',
+    recipeSheetServings: 'Couverts',
+    recipeSheetServingsRequired: 'Saisissez un nombre entier positif de couverts.',
+    recipeSheetRecipes: 'Recettes à inclure',
+    recipeSheetNoRecipesSelected: 'Sélectionnez au moins une recette.',
+    recipeSheetExport: 'Exporter',
+    recipeSheetError: 'La feuille de recettes n’a pas pu être exportée.',
     noEligibleRecipes: 'Complétez une recette avant de l’ajouter à un événement.',
     saveEvent: 'Enregistrer l’événement',
     deleteEvent: 'Supprimer l’événement',
@@ -738,6 +754,7 @@ function App() {
   const [error, setError] = useState<string | null>(null)
   const [libraryStatus, setLibraryStatus] = useState<string | null>(null)
   const [exportError, setExportError] = useState<string | null>(null)
+  const [recipeSheetEvent, setRecipeSheetEvent] = useState<EventPlan | null>(null)
   const [libraryReloadCounter, setLibraryReloadCounter] = useState(0)
 
   useEffect(() => {
@@ -2238,6 +2255,16 @@ function App() {
                             >
                               {text.exportEventPdf}
                             </button>
+                            <button
+                              type="button"
+                              className="button button-secondary"
+                              disabled={event.mealServices.every((service) =>
+                                service.courses.every((course) => course.entries.length === 0),
+                              )}
+                              onClick={() => setRecipeSheetEvent(event)}
+                            >
+                              {text.exportRecipeSheet}
+                            </button>
                             <button type="button" className="button button-secondary" onClick={() => openEventForm(event)}>
                               {language === 'fr' ? 'Modifier l’événement' : 'Edit Event'}
                             </button>
@@ -2288,6 +2315,14 @@ function App() {
                 </>
                 )}
               </div>
+            )}
+            {recipeSheetEvent && (
+              <EventRecipeSheetDialog
+                event={recipeSheetEvent}
+                language={language}
+                text={text}
+                onClose={() => setRecipeSheetEvent(null)}
+              />
             )}
           </section>
         )}
@@ -3283,6 +3318,196 @@ function EventGuestCountField({
         </span>
       )}
     </div>
+  )
+}
+
+function eventUniqueRecipes(event: EventPlan): Array<{ id: number; title: string }> {
+  const seen = new Set<number>()
+  const recipes: Array<{ id: number; title: string }> = []
+  for (const service of event.mealServices) {
+    for (const course of service.courses) {
+      for (const entry of course.entries) {
+        if (seen.has(entry.recipeId)) continue
+        seen.add(entry.recipeId)
+        recipes.push({ id: entry.recipeId, title: entry.recipeTitle })
+      }
+    }
+  }
+  return recipes
+}
+
+function EventRecipeSheetDialog({
+  event,
+  language,
+  text,
+  onClose,
+}: {
+  event: EventPlan
+  language: Language
+  text: (typeof copy)[Language]
+  onClose: () => void
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const uniqueRecipes = eventUniqueRecipes(event)
+  const [servings, setServings] = useState('6')
+  const [selectedRecipeIds, setSelectedRecipeIds] = useState<Set<number>>(
+    () => new Set(uniqueRecipes.map((recipe) => recipe.id)),
+  )
+  const [exportError, setExportError] = useState<string | null>(null)
+  const [exporting, setExporting] = useState(false)
+  const titleId = `recipe-sheet-title-${event.id}`
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+
+    const scrollY = window.scrollY
+    const previousOverflow = document.documentElement.style.overflow
+
+    if (typeof dialog.showModal === 'function') {
+      dialog.showModal()
+    } else {
+      dialog.setAttribute('open', '')
+    }
+    document.documentElement.style.overflow = 'hidden'
+
+    return () => {
+      if (dialog.open) {
+        if (typeof dialog.close === 'function') {
+          dialog.close()
+        } else {
+          dialog.removeAttribute('open')
+        }
+      }
+      document.documentElement.style.overflow = previousOverflow
+      if (window.scrollY !== scrollY) window.scrollTo(0, scrollY)
+    }
+  }, [])
+
+  const servingCount = parseGuestCount(servings)
+  const canExport = servingCount !== null && selectedRecipeIds.size > 0 && !exporting
+
+  function toggleRecipe(id: number) {
+    setSelectedRecipeIds((current) => {
+      const next = new Set(current)
+      if (next.has(id)) {
+        next.delete(id)
+      } else {
+        next.add(id)
+      }
+      return next
+    })
+  }
+
+  async function handleExport() {
+    if (servingCount === null || selectedRecipeIds.size === 0) return
+    setExportError(null)
+    setExporting(true)
+    try {
+      const outputPath = await save({
+        defaultPath: `${event.name}.pdf`,
+        filters: [{ name: 'PDF', extensions: ['pdf'] }],
+      })
+      if (!outputPath) return
+      await invoke('export_event_recipes_sheet_pdf', {
+        eventId: event.id,
+        recipeIds: uniqueRecipes
+          .filter((recipe) => selectedRecipeIds.has(recipe.id))
+          .map((recipe) => recipe.id),
+        servings: servingCount,
+        language,
+        outputPath,
+      })
+      onClose()
+    } catch (error) {
+      setExportError(exportErrorMessage(error, text.recipeSheetError))
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="recipe-dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault()
+        onClose()
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') onClose()
+      }}
+      onClick={(event) => {
+        if (event.target !== event.currentTarget) return
+        const bounds = event.currentTarget.getBoundingClientRect()
+        const outsideDialog =
+          event.clientX < bounds.left
+          || event.clientX > bounds.right
+          || event.clientY < bounds.top
+          || event.clientY > bounds.bottom
+        if (outsideDialog) onClose()
+      }}
+    >
+      <div className="recipe-dialog-header">
+        <div>
+          <h2 id={titleId}>{text.recipeSheetTitle}</h2>
+          <p className="recipe-status">{event.name}</p>
+        </div>
+        <button
+          type="button"
+          className="recipe-dialog-close"
+          aria-label={text.closeRecipeDetails}
+          onClick={onClose}
+        >
+          ×
+        </button>
+      </div>
+      <div className="recipe-dialog-scroll">
+        <EventGuestCountField
+          id={`recipe-sheet-servings-${event.id}`}
+          label={text.recipeSheetServings}
+          value={servings}
+          language={language}
+          required
+          onChange={setServings}
+        />
+        {servingCount === null && (
+          <p className="recipe-error" role="alert">{text.recipeSheetServingsRequired}</p>
+        )}
+        <fieldset className="recipe-sheet-recipes">
+          <legend>{text.recipeSheetRecipes}</legend>
+          {uniqueRecipes.map((recipe) => (
+            <label key={recipe.id}>
+              <input
+                type="checkbox"
+                checked={selectedRecipeIds.has(recipe.id)}
+                onChange={() => toggleRecipe(recipe.id)}
+              />
+              {recipe.title}
+            </label>
+          ))}
+        </fieldset>
+        {selectedRecipeIds.size === 0 && (
+          <p className="recipe-error" role="alert">{text.recipeSheetNoRecipesSelected}</p>
+        )}
+        {exportError && <p className="recipe-error" role="alert">{exportError}</p>}
+      </div>
+      <div className="recipe-dialog-footer">
+        <button type="button" className="button button-secondary" onClick={onClose}>
+          {text.cancel}
+        </button>
+        <button
+          type="button"
+          className="button button-primary"
+          disabled={!canExport}
+          onClick={handleExport}
+        >
+          {text.recipeSheetExport}
+        </button>
+      </div>
+    </dialog>
   )
 }
 

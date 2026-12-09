@@ -109,3 +109,7 @@ _Avoid_: fixed amount, ingredient amount
 **Shopping list**:
 The read-only event view of aggregated ingredient requirements.
 _Avoid_: inventory list
+
+**Recipe sheet**:
+A printable A4 handout of an Event’s Recipes, each scaled to one fixed serving count and listed once in first-appearance order.
+_Avoid_: menu, cookbook (when referring to the participant handout)
