@@ -51,11 +51,11 @@ type IngredientDefaultAmountKind = 'unit' | 'qualitativePreset'
 
 type IngredientDefaultAmountInput = {
   kind: IngredientDefaultAmountKind
-  id: number
+  unit: IngredientUnit | null
+  qualitativePresetId: number | null
 }
 
 type IngredientDefaultAmount = IngredientDefaultAmountInput & {
-  unit: IngredientUnit | null
   qualitativeAmount: string | null
   isArchived: boolean
 }
@@ -314,6 +314,7 @@ const copy = {
     customUnitRequired: 'Enter a custom count unit.',
     unitRequired: 'Choose a valid unit.',
     unit: 'Unit',
+    noUnit: 'No unit',
     massUnits: 'Mass',
     volumeUnits: 'Volume',
     countUnits: 'Count',
@@ -364,7 +365,8 @@ const copy = {
     recipeSheetError: 'The Recipe sheet could not be exported.',
     noEligibleRecipes: 'Complete a Recipe before adding it to an Event.',
     saveEvent: 'Save Event',
-    deleteEvent: 'Delete Event',
+    editEvent: 'Edit',
+    deleteEvent: 'Delete',
     deleteEventConfirmation: 'Delete this Event and its plan?',
     noEvents: 'No Events yet',
     mealServicesShort: 'meal services',
@@ -409,8 +411,8 @@ const copy = {
     saveQualitativeAmount: 'Enregistrer la quantité qualitative',
     renameUnit: 'Renommer l’unité',
     unitNameRequired: 'Saisissez un libellé d’unité.',
-    defaultAmount: 'Quantité par défaut',
-    defaultAmountNone: 'Aucune quantité par défaut',
+    defaultAmount: 'Unité par défaut',
+    defaultAmountNone: 'Aucune unité par défaut',
     defaultAmountArchived: 'archivée',
     qualitativePreset: 'Quantité qualitative prédéfinie',
     qualitativePresetFreeText: 'Saisir une quantité personnalisée',
@@ -500,6 +502,7 @@ const copy = {
     customUnitRequired: 'Saisissez une unité de comptage personnalisée.',
     unitRequired: 'Choisissez une unité valide.',
     unit: 'Unité',
+    noUnit: 'Sans unité',
     massUnits: 'Masse',
     volumeUnits: 'Volume',
     countUnits: 'Comptage',
@@ -550,7 +553,8 @@ const copy = {
     recipeSheetError: 'La feuille de recettes n’a pas pu être exportée.',
     noEligibleRecipes: 'Complétez une recette avant de l’ajouter à un événement.',
     saveEvent: 'Enregistrer l’événement',
-    deleteEvent: 'Supprimer l’événement',
+    editEvent: 'Modifier',
+    deleteEvent: 'Supprimer',
     deleteEventConfirmation: 'Supprimer cet événement et son plan ?',
     noEvents: 'Aucun événement pour le moment',
     mealServicesShort: 'repas',
@@ -646,6 +650,40 @@ function CloseIcon() {
   )
 }
 
+function PdfIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M5 2.5h6l4 4v11H5v-15Z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+      <path d="M11 2.5v4h4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+      <path d="M7.5 10.5h5M7.5 13h3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+function SheetIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="3.5" y="3.5" width="13" height="13" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M3.5 7.5h13M8 7.5v9" fill="none" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  )
+}
+
+function TrashIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path
+        d="M4 5.5h12M8 5.5v-2h4v2M6 5.5l.7 11h6.6l.7-11M8.5 8.5v5M11.5 8.5v5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 function DefaultAmountField({
   id,
   value,
@@ -667,13 +705,18 @@ function DefaultAmountField({
   language: Language
   onChange: (value: string) => void
 }) {
-  const selectedUnitId = value.startsWith('unit:') ? Number(value.slice('unit:'.length)) : null
-  const selectedPresetId = value.startsWith('preset:')
-    ? Number(value.slice('preset:'.length))
+  const selected = parseDefaultAmountSelection(value)
+  const selectedUnit = selected?.kind === 'unit' ? selected.unit : null
+  const selectedPresetId = selected?.kind === 'qualitativePreset'
+    ? selected.qualitativePresetId
     : null
-  const selectedArchivedUnit = selectedUnitId === null
+  const selectedArchivedUnit = selectedUnit === null || selectedUnit.kind === 'mass' || selectedUnit.kind === 'volume'
     ? undefined
-    : archivedUnits.find(({ unit }) => unit.id === selectedUnitId)?.unit
+    : archivedUnits.find(
+        ({ unit }) =>
+          (unit.origin === 'builtInCount' ? 'builtInCount' : 'customCount') === selectedUnit.kind
+          && sameCatalogLabel(unit.label, selectedUnit.value),
+      )?.unit
   const selectedArchivedPreset = selectedPresetId === null
     ? undefined
     : archivedPresets.find(({ preset }) => preset.id === selectedPresetId)?.preset
@@ -683,33 +726,31 @@ function DefaultAmountField({
   const presetChoices = selectedArchivedPreset
     ? [...presets, selectedArchivedPreset]
     : presets
+  const options: SelectMenuOption[] = [
+    { value: '', label: text.defaultAmountNone },
+    { value: 'unit:mass:g', label: 'g', group: text.massUnits },
+    { value: 'unit:mass:kg', label: 'kg', group: text.massUnits },
+    { value: 'unit:volume:ml', label: 'ml', group: text.volumeUnits },
+    { value: 'unit:volume:l', label: 'L', group: text.volumeUnits },
+    ...unitChoices.map((unit) => ({
+      value: `unit:${unit.origin === 'builtInCount' ? 'builtInCount' : 'customCount'}:${unit.label}`,
+      label: `${catalogUnitLabel(unit, language)}${unit.isArchived ? ` (${text.defaultAmountArchived})` : ''}`,
+      group: text.countUnits,
+    })),
+    ...presetChoices.map((preset) => ({
+      value: `preset:${preset.id}`,
+      label: `${preset.label}${preset.isArchived ? ` (${text.defaultAmountArchived})` : ''}`,
+      group: text.qualitativeAmountsHeading,
+    })),
+  ]
   return (
-    <label className="default-amount-field" htmlFor={id}>
-      <span>{text.defaultAmount}</span>
-      <select id={id} value={value} onChange={(event) => onChange(event.target.value)}>
-        <option value="">{text.defaultAmountNone}</option>
-        {unitChoices.length > 0 && (
-          <optgroup label={text.countUnitsHeading}>
-            {unitChoices.map((unit) => (
-              <option value={`unit:${unit.id}`} key={`unit-${unit.id}`}>
-                {catalogUnitLabel(unit, language)}
-                {unit.isArchived ? ` (${text.defaultAmountArchived})` : ''}
-              </option>
-            ))}
-          </optgroup>
-        )}
-        {presetChoices.length > 0 && (
-          <optgroup label={text.qualitativeAmountsHeading}>
-            {presetChoices.map((preset) => (
-              <option value={`preset:${preset.id}`} key={`preset-${preset.id}`}>
-                {preset.label}
-                {preset.isArchived ? ` (${text.defaultAmountArchived})` : ''}
-              </option>
-            ))}
-          </optgroup>
-        )}
-      </select>
-    </label>
+    <SelectMenu
+      id={id}
+      label={text.defaultAmount}
+      value={value}
+      options={options}
+      onChange={onChange}
+    />
   )
 }
 
@@ -1156,10 +1197,7 @@ function App() {
         name: editingIngredientName,
       })
       const nextDefault = parseDefaultAmountSelection(editingIngredientDefault)
-      const nextSelection = nextDefault
-        ? `${nextDefault.kind === 'unit' ? 'unit' : 'preset'}:${nextDefault.id}`
-        : ''
-      if (nextSelection !== defaultAmountSelection(renamed.defaultAmount)) {
+      if (defaultAmountSelection(nextDefault) !== defaultAmountSelection(renamed.defaultAmount)) {
         renamed = await invoke<Ingredient>('set_ingredient_default_amount', {
           id: editingIngredientId,
           defaultAmount: nextDefault,
@@ -2231,46 +2269,66 @@ function App() {
                             <p>{formatServings(event.guestCount, language)}</p>
                           </div>
                           <div className="event-actions">
-                            <button
-                              type="button"
-                              className="button button-secondary"
-                              onClick={async () => {
-                                const outputPath = await save({
-                                  defaultPath: `${event.name}.pdf`,
-                                  filters: [{ name: 'PDF', extensions: ['pdf'] }],
-                                })
-                                if (outputPath) {
-                                  setExportError(null)
-                                  try {
-                                    await invoke('export_event_pdf', {
-                                      eventId: event.id,
-                                      language,
-                                      outputPath,
-                                    })
-                                  } catch (exportError) {
-                                    setExportError(exportErrorMessage(exportError, text.exportPdfError))
+                            <div className="event-action-group">
+                              <button
+                                type="button"
+                                className="button button-secondary"
+                                title={text.exportEventPdf}
+                                onClick={async () => {
+                                  const outputPath = await save({
+                                    defaultPath: `${event.name}.pdf`,
+                                    filters: [{ name: 'PDF', extensions: ['pdf'] }],
+                                  })
+                                  if (outputPath) {
+                                    setExportError(null)
+                                    try {
+                                      await invoke('export_event_pdf', {
+                                        eventId: event.id,
+                                        language,
+                                        outputPath,
+                                      })
+                                    } catch (exportError) {
+                                      setExportError(exportErrorMessage(exportError, text.exportPdfError))
+                                    }
                                   }
-                                }
-                              }}
-                            >
-                              {text.exportEventPdf}
-                            </button>
-                            <button
-                              type="button"
-                              className="button button-secondary"
-                              disabled={event.mealServices.every((service) =>
-                                service.courses.every((course) => course.entries.length === 0),
-                              )}
-                              onClick={() => setRecipeSheetEvent(event)}
-                            >
-                              {text.exportRecipeSheet}
-                            </button>
-                            <button type="button" className="button button-secondary" onClick={() => openEventForm(event)}>
-                              {language === 'fr' ? 'Modifier l’événement' : 'Edit Event'}
-                            </button>
-                            <button type="button" className="button button-secondary" onClick={() => handleDeleteEvent(event.id)}>
-                              {text.deleteEvent}
-                            </button>
+                                }}
+                              >
+                                <PdfIcon />
+                                <span>{text.exportEventPdf}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="button button-secondary"
+                                title={text.exportRecipeSheet}
+                                disabled={event.mealServices.every((service) =>
+                                  service.courses.every((course) => course.entries.length === 0),
+                                )}
+                                onClick={() => setRecipeSheetEvent(event)}
+                              >
+                                <SheetIcon />
+                                <span>{text.exportRecipeSheet}</span>
+                              </button>
+                            </div>
+                            <div className="event-action-group">
+                              <button
+                                type="button"
+                                className="button button-secondary"
+                                title={text.editEvent}
+                                onClick={() => openEventForm(event)}
+                              >
+                                <RenameIcon />
+                                <span>{text.editEvent}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="button button-secondary event-action-danger"
+                                title={text.deleteEvent}
+                                onClick={() => handleDeleteEvent(event.id)}
+                              >
+                                <TrashIcon />
+                                <span>{text.deleteEvent}</span>
+                              </button>
+                            </div>
                           </div>
                           <div className="event-services">
                             {event.mealServices.map((service) => (
@@ -2785,22 +2843,45 @@ function defaultAmountLabel(amount: IngredientDefaultAmount, language: Language)
   return amount.qualitativeAmount ?? ''
 }
 
-function defaultAmountSelection(amount: IngredientDefaultAmount | null | undefined): string {
+function defaultAmountSelection(
+  amount: IngredientDefaultAmountInput | null | undefined,
+): string {
   if (!amount) return ''
-  return amount.kind === 'unit' ? `unit:${amount.id}` : `preset:${amount.id}`
+  if (amount.kind === 'unit' && amount.unit) {
+    return `unit:${amount.unit.kind}:${amount.unit.value}`
+  }
+  if (amount.kind === 'qualitativePreset' && amount.qualitativePresetId !== null) {
+    return `preset:${amount.qualitativePresetId}`
+  }
+  return ''
 }
 
 function parseDefaultAmountSelection(
   selection: string,
 ): IngredientDefaultAmountInput | null {
   if (!selection) return null
-  const separator = selection.indexOf(':')
-  if (separator < 0) return null
-  const kind = selection.slice(0, separator)
-  const id = Number(selection.slice(separator + 1))
-  if (!Number.isInteger(id) || id <= 0) return null
-  if (kind === 'unit') return { kind: 'unit', id }
-  if (kind === 'preset') return { kind: 'qualitativePreset', id }
+  if (selection.startsWith('unit:')) {
+    const rest = selection.slice('unit:'.length)
+    const separator = rest.indexOf(':')
+    if (separator < 0) return null
+    const kind = rest.slice(0, separator)
+    const value = rest.slice(separator + 1)
+    if (!value || !isIngredientUnitKind(kind)) return null
+    return {
+      kind: 'unit',
+      unit: { kind, value },
+      qualitativePresetId: null,
+    }
+  }
+  if (selection.startsWith('preset:')) {
+    const id = Number(selection.slice('preset:'.length))
+    if (!Number.isInteger(id) || id <= 0) return null
+    return {
+      kind: 'qualitativePreset',
+      unit: null,
+      qualitativePresetId: id,
+    }
+  }
   return null
 }
 
@@ -2830,7 +2911,8 @@ function parseGuestCount(value: string): number | null {
 
 function formatIngredientAmount(line: RecipeIngredientLine, language: Language): string {
   if (line.qualitativeAmount) return line.qualitativeAmount
-  if (!line.quantity || !line.unit) return ''
+  if (!line.quantity) return ''
+  if (!line.unit) return localizeDecimal(line.quantity, language)
   return `${localizeDecimal(line.quantity, language)} ${ingredientUnitLabel(line.unit, language, line.quantity)}`
 }
 
@@ -3577,10 +3659,24 @@ function SelectMenu({
 }) {
   const [isOpen, setIsOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
+  const [dropUp, setDropUp] = useState(false)
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const selectedIndex = options.findIndex((option) => option.value === value)
   const selected = selectedIndex >= 0 ? options[selectedIndex] : undefined
   const listId = `${id}-options`
   const optionId = (index: number) => `${listId}-${index}`
+  const menuMaxHeight = 240
+
+  function openMenu() {
+    const trigger = triggerRef.current
+    if (trigger) {
+      const rect = trigger.getBoundingClientRect()
+      const spaceBelow = window.innerHeight - rect.bottom
+      const spaceAbove = rect.top
+      setDropUp(spaceBelow < menuMaxHeight && spaceAbove > spaceBelow)
+    }
+    setIsOpen(true)
+  }
 
   function commit(index: number) {
     const option = options[index]
@@ -3591,7 +3687,7 @@ function SelectMenu({
   }
 
   function moveActive(offset: 1 | -1) {
-    setIsOpen(true)
+    if (!isOpen) openMenu()
     setActiveIndex((current) => {
       if (options.length === 0) return -1
       if (current < 0) return offset === 1 ? 0 : options.length - 1
@@ -3617,7 +3713,7 @@ function SelectMenu({
       if (isOpen) {
         commit(activeIndex >= 0 ? activeIndex : selectedIndex)
       } else {
-        setIsOpen(true)
+        openMenu()
         setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0)
       }
     } else if (event.key === 'Escape') {
@@ -3638,6 +3734,7 @@ function SelectMenu({
     >
       <span className="select-menu-label" id={`${id}-label`}>{label}</span>
       <button
+        ref={triggerRef}
         type="button"
         id={id}
         role="combobox"
@@ -3648,7 +3745,11 @@ function SelectMenu({
         aria-activedescendant={isOpen && activeIndex >= 0 ? optionId(activeIndex) : undefined}
         className="select-menu-trigger"
         onClick={() => {
-          setIsOpen((current) => !current)
+          if (isOpen) {
+            setIsOpen(false)
+          } else {
+            openMenu()
+          }
           setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0)
         }}
         onKeyDown={handleKeyDown}
@@ -3661,7 +3762,7 @@ function SelectMenu({
       {isOpen && (
         <ul
           id={listId}
-          className="event-recipe-options select-menu-options"
+          className={`event-recipe-options select-menu-options${dropUp ? ' select-menu-options-up' : ''}`}
           role="listbox"
           aria-labelledby={`${id}-label`}
         >
@@ -3725,7 +3826,7 @@ function RecipeIngredientEditor({
   const [amountType, setAmountType] = useState<'numeric' | 'qualitative'>('numeric')
   const [quantity, setQuantity] = useState('')
   const [qualitativeAmount, setQualitativeAmount] = useState('')
-  const [unitSelection, setUnitSelection] = useState('mass:g')
+  const [unitSelection, setUnitSelection] = useState('')
   const [presetSelection, setPresetSelection] = useState('custom')
   const [newUnitLabel, setNewUnitLabel] = useState('')
   const [newPresetLabel, setNewPresetLabel] = useState('')
@@ -3772,12 +3873,16 @@ function RecipeIngredientEditor({
     if (defaultAmount?.kind === 'qualitativePreset' && defaultAmount.qualitativeAmount) {
       setAmountType('qualitative')
       setQualitativeAmount(defaultAmount.qualitativeAmount)
-      setPresetSelection(`preset:${defaultAmount.id}`)
-      setUnitSelection('mass:g')
+      setPresetSelection(
+        defaultAmount.qualitativePresetId === null
+          ? 'custom'
+          : `preset:${defaultAmount.qualitativePresetId}`,
+      )
+      setUnitSelection('')
       return
     }
     setAmountType('numeric')
-    setUnitSelection('mass:g')
+    setUnitSelection('')
     setPresetSelection('custom')
     setQualitativeAmount('')
   }
@@ -3856,19 +3961,23 @@ function RecipeIngredientEditor({
         setError(text.quantityRequired)
         return
       }
-      const parsedUnit = splitUnitSelection(unitSelection)
-      if (!parsedUnit || !isIngredientUnitKind(parsedUnit.kind) || !parsedUnit.value) {
-        setError(text.unitRequired)
-        return
+      let unit: IngredientUnit | null = null
+      if (unitSelection) {
+        const parsedUnit = splitUnitSelection(unitSelection)
+        if (!parsedUnit || !isIngredientUnitKind(parsedUnit.kind) || !parsedUnit.value) {
+          setError(text.unitRequired)
+          return
+        }
+        unit = {
+          kind: parsedUnit.kind,
+          value: parsedUnit.value,
+        }
       }
       const updatedLine = {
         ingredientId,
         quantity: quantity.trim(),
         qualitativeAmount: null,
-        unit: {
-          kind: parsedUnit.kind,
-          value: parsedUnit.value,
-        },
+        unit,
       }
       updateLines(updatedLine)
       setQuantity('')
@@ -3909,7 +4018,7 @@ function RecipeIngredientEditor({
     setQualitativeAmount(line.qualitativeAmount ?? '')
     setNewUnitLabel('')
     setNewPresetLabel('')
-    setUnitSelection(line.unit ? `${line.unit.kind}:${line.unit.value}` : 'mass:g')
+    setUnitSelection(line.unit ? `${line.unit.kind}:${line.unit.value}` : '')
     if (line.qualitativeAmount) {
       const matchingPreset = qualitativePresets.find(
         (preset) => sameCatalogLabel(preset.label, line.qualitativeAmount ?? ''),
@@ -3949,6 +4058,7 @@ function RecipeIngredientEditor({
     ? { kind: selectedUnit.kind, value: selectedUnit.value }
     : null
   const unitOptions: SelectMenuOption[] = [
+    { value: '', label: text.noUnit },
     { value: 'mass:g', label: 'g', group: text.massUnits },
     { value: 'mass:kg', label: 'kg', group: text.massUnits },
     { value: 'volume:ml', label: 'ml', group: text.volumeUnits },

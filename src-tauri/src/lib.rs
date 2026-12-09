@@ -375,15 +375,16 @@ pub enum IngredientDefaultAmountKind {
 #[serde(rename_all = "camelCase")]
 pub struct IngredientDefaultAmountInput {
     pub kind: IngredientDefaultAmountKind,
-    pub id: i64,
+    pub unit: Option<IngredientUnit>,
+    pub qualitative_preset_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngredientDefaultAmount {
     pub kind: IngredientDefaultAmountKind,
-    pub id: i64,
     pub unit: Option<IngredientUnit>,
+    pub qualitative_preset_id: Option<i64>,
     pub qualitative_amount: Option<String>,
     pub is_archived: bool,
 }
@@ -751,11 +752,13 @@ impl RecipeStore {
                     unit_kind TEXT,
                     unit_value TEXT,
                     CHECK (
-                        (quantity IS NOT NULL AND qualitative_amount IS NULL
-                            AND unit_kind IS NOT NULL AND unit_value IS NOT NULL)
-                        OR
-                        (quantity IS NULL AND qualitative_amount IS NOT NULL
-                            AND unit_kind IS NULL AND unit_value IS NULL)
+                        ((unit_kind IS NULL) = (unit_value IS NULL))
+                        AND (
+                            (quantity IS NOT NULL AND qualitative_amount IS NULL)
+                            OR
+                            (quantity IS NULL AND qualitative_amount IS NOT NULL
+                                AND unit_kind IS NULL AND unit_value IS NULL)
+                        )
                     ),
                     UNIQUE (recipe_id, position)
                 );
@@ -796,6 +799,10 @@ impl RecipeStore {
             "default_qualitative_preset_id",
             "INTEGER REFERENCES qualitative_amount_presets(id)",
         )?;
+        ensure_column(&connection, "ingredients", "default_unit_kind", "TEXT")?;
+        ensure_column(&connection, "ingredients", "default_unit_value", "TEXT")?;
+        migrate_default_amount_units(&connection)?;
+        ensure_unitless_ingredient_lines(&connection)?;
         seed_unit_catalog(&mut connection)
     }
 
@@ -859,15 +866,16 @@ impl RecipeStore {
             return Err("Ingredient name is required.".into());
         }
         let connection = self.connection()?;
-        let (unit_id, preset_id) = match default_amount {
+        let (unit_kind, unit_value, preset_id) = match default_amount {
             Some(default_amount) => validate_default_amount(&connection, default_amount)?,
-            None => (None, None),
+            None => (None, None, None),
         };
         connection
             .execute(
-                "INSERT INTO ingredients (name, default_unit_id, default_qualitative_preset_id)
-                 VALUES (?1, ?2, ?3)",
-                params![name, unit_id, preset_id],
+                "INSERT INTO ingredients
+                     (name, default_unit_kind, default_unit_value, default_qualitative_preset_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![name, unit_kind, unit_value, preset_id],
             )
             .map_err(|error| error.to_string())?;
         Self::load_ingredient_from(&connection, connection.last_insert_rowid())
@@ -879,16 +887,18 @@ impl RecipeStore {
         default_amount: Option<&IngredientDefaultAmountInput>,
     ) -> Result<Ingredient, String> {
         let connection = self.connection()?;
-        let (unit_id, preset_id) = match default_amount {
+        let (unit_kind, unit_value, preset_id) = match default_amount {
             Some(default_amount) => validate_default_amount(&connection, default_amount)?,
-            None => (None, None),
+            None => (None, None, None),
         };
         let updated = connection
             .execute(
                 "UPDATE ingredients
-                 SET default_unit_id = ?1, default_qualitative_preset_id = ?2
-                 WHERE id = ?3",
-                params![unit_id, preset_id, id],
+                 SET default_unit_kind = ?1,
+                     default_unit_value = ?2,
+                     default_qualitative_preset_id = ?3
+                 WHERE id = ?4",
+                params![unit_kind, unit_value, preset_id, id],
             )
             .map_err(|error| error.to_string())?;
         if updated == 0 {
@@ -1029,6 +1039,15 @@ impl RecipeStore {
                  SET unit_value = ?1
                  WHERE unit_kind = 'custom_count'
                    AND lower(trim(unit_value)) = lower(trim(?2))",
+                params![label, unit.label],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "UPDATE ingredients
+                 SET default_unit_value = ?1
+                 WHERE default_unit_kind = 'custom_count'
+                   AND lower(trim(default_unit_value)) = lower(trim(?2))",
                 params![label, unit.label],
             )
             .map_err(|error| error.to_string())?;
@@ -1408,9 +1427,10 @@ impl RecipeStore {
     }
 
     fn load_ingredient_from(connection: &Connection, id: i64) -> Result<Ingredient, String> {
-        let (id, name, is_archived, unit_id, preset_id) = connection
+        let (id, name, is_archived, unit_kind, unit_value, preset_id) = connection
             .query_row(
-                "SELECT id, name, archived, default_unit_id, default_qualitative_preset_id
+                "SELECT id, name, archived, default_unit_kind, default_unit_value,
+                        default_qualitative_preset_id
                  FROM ingredients WHERE id = ?1",
                 [id],
                 |row| {
@@ -1418,8 +1438,9 @@ impl RecipeStore {
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, bool>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
                     ))
                 },
             )
@@ -1430,7 +1451,7 @@ impl RecipeStore {
             id,
             name,
             is_archived,
-            default_amount: load_default_amount(connection, unit_id, preset_id)?,
+            default_amount: load_default_amount(connection, unit_kind, unit_value, preset_id)?,
         })
     }
 
@@ -1656,7 +1677,7 @@ impl RecipeStore {
         let mut statement = connection
             .prepare(
                 "SELECT l.position, i.id, i.name, i.archived, l.quantity, l.qualitative_amount,
-                        l.unit_kind, l.unit_value, i.default_unit_id,
+                        l.unit_kind, l.unit_value, i.default_unit_kind, i.default_unit_value,
                         i.default_qualitative_preset_id
                  FROM recipe_ingredient_lines l
                  JOIN ingredients i ON i.id = l.ingredient_id
@@ -1674,8 +1695,9 @@ impl RecipeStore {
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
-                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
                 ))
             })
             .map_err(|error| error.to_string())?
@@ -1693,7 +1715,8 @@ impl RecipeStore {
                     qualitative_amount,
                     kind,
                     value,
-                    default_unit_id,
+                    default_unit_kind,
+                    default_unit_value,
                     default_qualitative_preset_id,
                 )| {
                     let unit = match (kind, value) {
@@ -1712,7 +1735,8 @@ impl RecipeStore {
                             is_archived,
                             default_amount: load_default_amount(
                                 connection,
-                                default_unit_id,
+                                default_unit_kind,
+                                default_unit_value,
                                 default_qualitative_preset_id,
                             )?,
                         },
@@ -2207,6 +2231,77 @@ fn ensure_column(
     Ok(())
 }
 
+fn migrate_default_amount_units(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "UPDATE ingredients
+             SET default_unit_kind = (
+                     SELECT CASE WHEN u.is_builtin = 1
+                                 THEN 'built_in_count' ELSE 'custom_count' END
+                     FROM units u WHERE u.id = ingredients.default_unit_id
+                 ),
+                 default_unit_value = (
+                     SELECT u.label FROM units u WHERE u.id = ingredients.default_unit_id
+                 )
+             WHERE default_unit_id IS NOT NULL
+               AND default_unit_kind IS NULL
+               AND default_unit_value IS NULL;
+             UPDATE ingredients SET default_unit_id = NULL WHERE default_unit_id IS NOT NULL;",
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn ensure_unitless_ingredient_lines(connection: &Connection) -> Result<(), String> {
+    let table_sql: String = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master
+             WHERE type = 'table' AND name = 'recipe_ingredient_lines'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !table_sql.contains("unit_kind IS NOT NULL AND unit_value IS NOT NULL") {
+        return Ok(());
+    }
+
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute_batch(
+            "CREATE TABLE recipe_ingredient_lines_rebuilt (
+                 id INTEGER PRIMARY KEY,
+                 recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+                 position INTEGER NOT NULL,
+                 ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+                 quantity TEXT,
+                 qualitative_amount TEXT,
+                 unit_kind TEXT,
+                 unit_value TEXT,
+                 CHECK (
+                     ((unit_kind IS NULL) = (unit_value IS NULL))
+                     AND (
+                         (quantity IS NOT NULL AND qualitative_amount IS NULL)
+                         OR
+                         (quantity IS NULL AND qualitative_amount IS NOT NULL
+                             AND unit_kind IS NULL AND unit_value IS NULL)
+                     )
+                 ),
+                 UNIQUE (recipe_id, position)
+             );
+             INSERT INTO recipe_ingredient_lines_rebuilt
+                 (id, recipe_id, position, ingredient_id, quantity, qualitative_amount,
+                  unit_kind, unit_value)
+             SELECT id, recipe_id, position, ingredient_id, quantity, qualitative_amount,
+                    unit_kind, unit_value
+             FROM recipe_ingredient_lines;
+             DROP TABLE recipe_ingredient_lines;
+             ALTER TABLE recipe_ingredient_lines_rebuilt RENAME TO recipe_ingredient_lines;",
+        )
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())
+}
+
 fn seed_unit_catalog(connection: &mut Connection) -> Result<(), String> {
     let seeded: bool = connection
         .query_row(
@@ -2260,62 +2355,106 @@ fn validate_catalog_label(label: &str) -> Result<String, String> {
 fn validate_default_amount(
     connection: &Connection,
     default_amount: &IngredientDefaultAmountInput,
-) -> Result<(Option<i64>, Option<i64>), String> {
-    let exists: bool = match default_amount.kind {
-        IngredientDefaultAmountKind::Unit => connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM units WHERE id = ?1)",
-                [default_amount.id],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?,
-        IngredientDefaultAmountKind::QualitativePreset => connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM qualitative_amount_presets WHERE id = ?1)",
-                [default_amount.id],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?,
-    };
-    if !exists {
-        return Err("Ingredient default amount not found.".into());
+) -> Result<(Option<String>, Option<String>, Option<i64>), String> {
+    match default_amount.kind {
+        IngredientDefaultAmountKind::Unit => {
+            let unit = default_amount
+                .unit
+                .as_ref()
+                .ok_or("Ingredient default unit is required.")?;
+            let value = unit.validate()?;
+            if matches!(
+                unit.kind,
+                IngredientUnitKind::BuiltInCount | IngredientUnitKind::CustomCount
+            ) {
+                let exists: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM units
+                         WHERE is_builtin = ?1 AND lower(trim(label)) = lower(trim(?2)))",
+                        params![unit.kind == IngredientUnitKind::BuiltInCount, value],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if !exists {
+                    return Err("Ingredient default unit not found.".into());
+                }
+            }
+            Ok((Some(unit.kind.as_str().to_owned()), Some(value), None))
+        }
+        IngredientDefaultAmountKind::QualitativePreset => {
+            let preset_id = default_amount
+                .qualitative_preset_id
+                .ok_or("Ingredient default qualitative amount is required.")?;
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM qualitative_amount_presets WHERE id = ?1)",
+                    [preset_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if !exists {
+                return Err("Ingredient default amount not found.".into());
+            }
+            Ok((None, None, Some(preset_id)))
+        }
     }
-    Ok(match default_amount.kind {
-        IngredientDefaultAmountKind::Unit => (Some(default_amount.id), None),
-        IngredientDefaultAmountKind::QualitativePreset => (None, Some(default_amount.id)),
-    })
 }
 
 fn load_default_amount(
     connection: &Connection,
-    unit_id: Option<i64>,
+    unit_kind: Option<String>,
+    unit_value: Option<String>,
     preset_id: Option<i64>,
 ) -> Result<Option<IngredientDefaultAmount>, String> {
-    if let Some(unit_id) = unit_id {
-        let unit = RecipeStore::load_unit(connection, unit_id)?;
-        let (kind, value) = match unit.origin {
-            UnitOrigin::BuiltInCount => (IngredientUnitKind::BuiltInCount, unit.label.clone()),
-            UnitOrigin::CustomCount => (IngredientUnitKind::CustomCount, unit.label.clone()),
-        };
-        return Ok(Some(IngredientDefaultAmount {
-            kind: IngredientDefaultAmountKind::Unit,
-            id: unit.id,
-            unit: Some(IngredientUnit { kind, value }),
-            qualitative_amount: None,
-            is_archived: unit.is_archived,
-        }));
+    match (unit_kind, unit_value) {
+        (Some(kind), Some(value)) => {
+            let kind = IngredientUnitKind::from_str(&kind)?;
+            let is_archived = match kind {
+                IngredientUnitKind::Mass | IngredientUnitKind::Volume => false,
+                IngredientUnitKind::BuiltInCount | IngredientUnitKind::CustomCount => {
+                    catalog_unit_is_archived(connection, kind, &value)?
+                }
+            };
+            return Ok(Some(IngredientDefaultAmount {
+                kind: IngredientDefaultAmountKind::Unit,
+                unit: Some(IngredientUnit { kind, value }),
+                qualitative_preset_id: None,
+                qualitative_amount: None,
+                is_archived,
+            }));
+        }
+        (None, None) => {}
+        _ => return Err("Invalid stored ingredient default unit.".into()),
     }
     if let Some(preset_id) = preset_id {
         let preset = RecipeStore::load_qualitative_amount_preset(connection, preset_id)?;
         return Ok(Some(IngredientDefaultAmount {
             kind: IngredientDefaultAmountKind::QualitativePreset,
-            id: preset.id,
             unit: None,
+            qualitative_preset_id: Some(preset.id),
             qualitative_amount: Some(preset.label),
             is_archived: preset.is_archived,
         }));
     }
     Ok(None)
+}
+
+fn catalog_unit_is_archived(
+    connection: &Connection,
+    kind: IngredientUnitKind,
+    value: &str,
+) -> Result<bool, String> {
+    connection
+        .query_row(
+            "SELECT archived FROM units
+             WHERE is_builtin = ?1 AND lower(trim(label)) = lower(trim(?2))
+             LIMIT 1",
+            params![kind == IngredientUnitKind::BuiltInCount, value],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+        .map(|archived| archived.unwrap_or(false))
 }
 
 fn unit_reference_count(connection: &Connection, unit: &Unit) -> Result<usize, String> {
@@ -2333,8 +2472,10 @@ fn unit_reference_count(connection: &Connection, unit: &Unit) -> Result<usize, S
         .map_err(|error| error.to_string())?;
     let defaults: usize = connection
         .query_row(
-            "SELECT COUNT(*) FROM ingredients WHERE default_unit_id = ?1",
-            [unit.id],
+            "SELECT COUNT(*) FROM ingredients
+             WHERE default_unit_kind = ?1
+               AND lower(trim(default_unit_value)) = lower(trim(?2))",
+            params![unit_kind, unit_value],
             |row| row.get(0),
         )
         .map_err(|error| error.to_string())?;
@@ -2376,6 +2517,12 @@ fn validate_ingredient_line(
                 unit_value: Some(unit_value),
             })
         }
+        (Some(quantity), None, None) => Ok(ValidatedIngredientLine {
+            quantity: Some(normalize_decimal(quantity)?),
+            qualitative_amount: None,
+            unit_kind: None,
+            unit_value: None,
+        }),
         (None, Some(amount), None) if !amount.trim().is_empty() => Ok(ValidatedIngredientLine {
             quantity: None,
             qualitative_amount: Some(amount.trim().to_owned()),
@@ -2383,7 +2530,7 @@ fn validate_ingredient_line(
             unit_value: None,
         }),
         _ => Err(
-            "Ingredient lines require either a numeric amount with a unit or a qualitative amount."
+            "Ingredient lines require either a numeric amount or a qualitative amount."
                 .into(),
         ),
     }
@@ -2418,7 +2565,7 @@ fn normalize_decimal(value: &str) -> Result<String, String> {
 struct NumericAccumulator {
     key: String,
     ingredient: Ingredient,
-    unit: IngredientUnit,
+    unit: Option<IngredientUnit>,
     numerator: i128,
     denominator: i128,
 }
@@ -2600,12 +2747,11 @@ fn build_shopping_list(
                             recipe_yield,
                             entry.effective_guest_count,
                         )?;
-                        let unit = line.unit.unwrap();
                         let item = (
                             line.ingredient,
                             Some(format!("{numerator}/{denominator}")),
                             None,
-                            Some(unit),
+                            line.unit,
                         );
                         service_entries.push(item.clone());
                         event_entries.push(item);
@@ -2655,7 +2801,7 @@ fn shopping_total_from_fraction_strings(
             });
             continue;
         }
-        let (Some(quantity), Some(unit)) = (quantity, unit) else {
+        let Some(quantity) = quantity else {
             continue;
         };
         let (numerator, denominator) = quantity
@@ -2667,62 +2813,68 @@ fn shopping_total_from_fraction_strings(
         let denominator = denominator
             .parse::<i128>()
             .map_err(|_| "Invalid shopping fraction.")?;
-        let (key, normalized_unit, base_numerator) = match unit.kind {
-            IngredientUnitKind::Mass => {
-                let base = if unit.value == "kg" {
-                    numerator * 1000
-                } else {
-                    numerator
-                };
-                (
-                    format!("mass:{}", ingredient.id),
-                    IngredientUnit {
-                        kind: unit.kind,
-                        value: if unit.value == "kg" {
-                            "kg".into()
+        let (key, normalized_unit, base_numerator) = match unit {
+            None => (format!("unitless:{}", ingredient.id), None, numerator),
+            Some(unit) => {
+                let (key, unit, base) = match unit.kind {
+                    IngredientUnitKind::Mass => {
+                        let base = if unit.value == "kg" {
+                            numerator * 1000
                         } else {
-                            "g".into()
-                        },
-                    },
-                    base,
-                )
-            }
-            IngredientUnitKind::Volume => {
-                let base = if unit.value == "l" {
-                    numerator * 1000
-                } else {
-                    numerator
-                };
-                (
-                    format!("volume:{}", ingredient.id),
-                    IngredientUnit {
-                        kind: unit.kind,
-                        value: if unit.value == "l" {
-                            "l".into()
+                            numerator
+                        };
+                        (
+                            format!("mass:{}", ingredient.id),
+                            IngredientUnit {
+                                kind: unit.kind,
+                                value: if unit.value == "kg" {
+                                    "kg".into()
+                                } else {
+                                    "g".into()
+                                },
+                            },
+                            base,
+                        )
+                    }
+                    IngredientUnitKind::Volume => {
+                        let base = if unit.value == "l" {
+                            numerator * 1000
                         } else {
-                            "ml".into()
+                            numerator
+                        };
+                        (
+                            format!("volume:{}", ingredient.id),
+                            IngredientUnit {
+                                kind: unit.kind,
+                                value: if unit.value == "l" {
+                                    "l".into()
+                                } else {
+                                    "ml".into()
+                                },
+                            },
+                            base,
+                        )
+                    }
+                    IngredientUnitKind::BuiltInCount => (
+                        format!("count:builtin:{}:{}", unit.value, ingredient.id),
+                        unit.clone(),
+                        numerator,
+                    ),
+                    IngredientUnitKind::CustomCount => (
+                        format!(
+                            "count:custom:{}:{}",
+                            normalize_label(&unit.value),
+                            ingredient.id
+                        ),
+                        IngredientUnit {
+                            kind: unit.kind,
+                            value: unit.value.trim().to_owned(),
                         },
-                    },
-                    base,
-                )
+                        numerator,
+                    ),
+                };
+                (key, Some(unit), base)
             }
-            IngredientUnitKind::BuiltInCount => (
-                format!("count:builtin:{}:{}", unit.value, ingredient.id),
-                unit.clone(),
-                numerator,
-            ),
-            IngredientUnitKind::CustomCount => (
-                format!(
-                    "count:custom:{}:{}",
-                    normalize_label(&unit.value),
-                    ingredient.id
-                ),
-                IngredientUnit {
-                    kind: unit.kind,
-                    value: unit.value.trim().to_owned(),
-                },
-                numerator,
-            ),
         };
         if let Some(accumulator) = numeric.iter_mut().find(|item| item.key == key) {
             let mut sum = (accumulator.numerator, accumulator.denominator);
@@ -2742,37 +2894,46 @@ fn shopping_total_from_fraction_strings(
 
     let mut numeric_lines = Vec::new();
     for accumulator in numeric {
-        let kind = accumulator.unit.kind;
-        let (display_quantity, unit_value) = match kind {
-            IngredientUnitKind::Mass => format_shopping_mass_volume(
-                accumulator.numerator,
-                accumulator.denominator,
-                "g",
-                "kg",
-            )?,
-            IngredientUnitKind::Volume => format_shopping_mass_volume(
-                accumulator.numerator,
-                accumulator.denominator,
-                "ml",
-                "l",
-            )?,
-            IngredientUnitKind::BuiltInCount | IngredientUnitKind::CustomCount => (
+        let (display_quantity, unit) = match accumulator.unit {
+            None => (
                 format_half_units(rounded_count_half_units(
                     accumulator.numerator,
                     accumulator.denominator,
                 )?),
-                accumulator.unit.value.clone(),
+                None,
             ),
+            Some(unit) => {
+                let kind = unit.kind;
+                let (display_quantity, unit_value) = match kind {
+                    IngredientUnitKind::Mass => format_shopping_mass_volume(
+                        accumulator.numerator,
+                        accumulator.denominator,
+                        "g",
+                        "kg",
+                    )?,
+                    IngredientUnitKind::Volume => format_shopping_mass_volume(
+                        accumulator.numerator,
+                        accumulator.denominator,
+                        "ml",
+                        "l",
+                    )?,
+                    IngredientUnitKind::BuiltInCount | IngredientUnitKind::CustomCount => (
+                        format_half_units(rounded_count_half_units(
+                            accumulator.numerator,
+                            accumulator.denominator,
+                        )?),
+                        unit.value.clone(),
+                    ),
+                };
+                (display_quantity, Some(IngredientUnit { kind, value: unit_value }))
+            }
         };
         numeric_lines.push(ShoppingLine {
             position: numeric_lines.len(),
             ingredient: accumulator.ingredient,
             display_quantity: Some(display_quantity),
             qualitative_amount: None,
-            unit: Some(IngredientUnit {
-                kind,
-                value: unit_value,
-            }),
+            unit,
         });
     }
     Ok(ShoppingTotal {
@@ -4906,6 +5067,176 @@ mod tests {
     }
 
     #[test]
+    fn unitless_numeric_ingredient_lines_are_saved_and_aggregated() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("library.sqlite");
+        let recipe_store = RecipeStore::new(&database_path);
+        let event_store = EventStore::new(&database_path);
+        recipe_store.initialize().expect("initialize recipes");
+        event_store.initialize().expect("initialize events");
+
+        let egg = recipe_store.create_ingredient("Egg").expect("create egg");
+        let recipe = recipe_store
+            .save(RecipeInput {
+                id: None,
+                title: "Omelette".into(),
+                description: None,
+                recipe_yield: Some(2),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![RecipeIngredientLineInput {
+                    ingredient_id: egg.id,
+                    quantity: Some("2".into()),
+                    qualitative_amount: None,
+                    unit: None,
+                }],
+            })
+            .expect("save Recipe with a unitless line");
+        assert_eq!(recipe.ingredient_lines[0].quantity, Some("2".into()));
+        assert_eq!(recipe.ingredient_lines[0].unit, None);
+
+        let saved = event_store
+            .save(EventInput {
+                id: None,
+                name: "Brunch".into(),
+                guest_count: 4,
+                meal_services: vec![MealServiceInput {
+                    id: None,
+                    name: "Brunch".into(),
+                    date_time: None,
+                    guest_count: None,
+                    position: 0,
+                    courses: vec![CourseInput {
+                        id: None,
+                        name: "Main".into(),
+                        guest_count: None,
+                        position: 0,
+                        entries: vec![EventRecipeEntryInput {
+                            id: None,
+                            recipe_id: recipe.id,
+                            guest_count: None,
+                            position: 0,
+                        }],
+                    }],
+                }],
+            })
+            .expect("save Event");
+
+        let total_line = &saved.shopping_list.event_total.numeric_lines[0];
+        assert_eq!(total_line.display_quantity, Some("4".into()));
+        assert_eq!(total_line.unit, None);
+    }
+
+    #[test]
+    fn legacy_ingredient_lines_accept_unitless_numeric_amounts_after_migration() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("library.sqlite");
+        let connection = Connection::open(&database_path).expect("open legacy database");
+        connection
+            .execute_batch(
+                "CREATE TABLE recipes (
+                     id INTEGER PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     description TEXT,
+                     recipe_yield INTEGER,
+                     prep_time_minutes INTEGER,
+                     cook_time_minutes INTEGER
+                 );
+                 CREATE TABLE ingredients (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE recipe_ingredient_lines (
+                     id INTEGER PRIMARY KEY,
+                     recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+                     position INTEGER NOT NULL,
+                     ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+                     quantity TEXT,
+                     qualitative_amount TEXT,
+                     unit_kind TEXT,
+                     unit_value TEXT,
+                     CHECK (
+                         (quantity IS NOT NULL AND qualitative_amount IS NULL
+                             AND unit_kind IS NOT NULL AND unit_value IS NOT NULL)
+                         OR
+                         (quantity IS NULL AND qualitative_amount IS NOT NULL
+                             AND unit_kind IS NULL AND unit_value IS NULL)
+                     ),
+                     UNIQUE (recipe_id, position)
+                 );
+                 INSERT INTO recipes (id, title) VALUES (1, 'Legacy');
+                 INSERT INTO ingredients (id, name) VALUES (1, 'Egg');
+                 INSERT INTO recipe_ingredient_lines
+                     (recipe_id, position, ingredient_id, quantity, unit_kind, unit_value)
+                 VALUES (1, 0, 1, '2', 'built_in_count', 'piece');",
+            )
+            .expect("create legacy schema");
+        drop(connection);
+
+        let store = RecipeStore::new(&database_path);
+        store.initialize().expect("migrate recipes");
+        store.initialize().expect("reinitialize recipes");
+
+        let connection = Connection::open(&database_path).expect("open migrated database");
+        let preserved: (String, String, String) = connection
+            .query_row(
+                "SELECT quantity, unit_kind, unit_value FROM recipe_ingredient_lines
+                 WHERE recipe_id = 1 AND position = 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("load preserved line");
+        assert_eq!(preserved, ("2".into(), "built_in_count".into(), "piece".into()));
+
+        connection
+            .execute(
+                "INSERT INTO recipe_ingredient_lines
+                     (recipe_id, position, ingredient_id, quantity)
+                 VALUES (1, 1, 1, '3')",
+                [],
+            )
+            .expect("insert unitless numeric line");
+    }
+
+    #[test]
+    fn legacy_default_unit_ids_migrate_to_unit_values() {
+        let temporary_directory = tempfile::tempdir().expect("create temporary directory");
+        let database_path = temporary_directory.path().join("library.sqlite");
+        let store = RecipeStore::new(&database_path);
+        store.initialize().expect("initialize recipes");
+        let ingredient = store.create_ingredient("Flour").expect("create Ingredient");
+        let unit = store.create_unit("packet").expect("create unit");
+        let connection = Connection::open(&database_path).expect("open database");
+        connection
+            .execute(
+                "UPDATE ingredients SET default_unit_id = ?1 WHERE id = ?2",
+                params![unit.id, ingredient.id],
+            )
+            .expect("set legacy default unit");
+        drop(connection);
+
+        store.initialize().expect("migrate default unit");
+
+        let migrated = store
+            .list_ingredients()
+            .expect("list Ingredients")
+            .into_iter()
+            .find(|candidate| candidate.id == ingredient.id)
+            .expect("reloaded Ingredient")
+            .default_amount
+            .expect("default amount");
+        assert_eq!(migrated.unit.expect("default unit").value, "packet");
+        let connection = Connection::open(&database_path).expect("open migrated database");
+        let legacy_id: Option<i64> = connection
+            .query_row(
+                "SELECT default_unit_id FROM ingredients WHERE id = ?1",
+                [ingredient.id],
+                |row| row.get(0),
+            )
+            .expect("load legacy column");
+        assert_eq!(legacy_id, None);
+    }
+
+    #[test]
     fn events_persist_meal_services_and_courses_with_guest_count_inheritance() {
         let temporary_directory = tempfile::tempdir().expect("create temporary directory");
         let database_path = temporary_directory.path().join("settings.sqlite");
@@ -6002,7 +6333,11 @@ mod tests {
                 "Salt",
                 Some(&IngredientDefaultAmountInput {
                     kind: IngredientDefaultAmountKind::Unit,
-                    id: pinch.id,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::CustomCount,
+                        value: "Pinch".into(),
+                    }),
+                    qualitative_preset_id: None,
                 }),
             )
             .expect("create Ingredient with default unit");
@@ -6111,7 +6446,8 @@ mod tests {
                 "Flour",
                 Some(&IngredientDefaultAmountInput {
                     kind: IngredientDefaultAmountKind::QualitativePreset,
-                    id: preset.id,
+                    unit: None,
+                    qualitative_preset_id: Some(preset.id),
                 }),
             )
             .expect("create Ingredient with default preset");
@@ -6226,7 +6562,11 @@ mod tests {
                 plain.id,
                 Some(&IngredientDefaultAmountInput {
                     kind: IngredientDefaultAmountKind::Unit,
-                    id: unit.id,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::CustomCount,
+                        value: "packet".into(),
+                    }),
+                    qualitative_preset_id: None,
                 }),
             )
             .expect("set unit default");
@@ -6255,12 +6595,30 @@ mod tests {
         assert!(store.delete_archived_unit(unit.id).is_err());
         store.restore_unit(unit.id).expect("restore unit");
 
+        let with_metric = store
+            .set_ingredient_default_amount(
+                plain.id,
+                Some(&IngredientDefaultAmountInput {
+                    kind: IngredientDefaultAmountKind::Unit,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::Mass,
+                        value: "kg".into(),
+                    }),
+                    qualitative_preset_id: None,
+                }),
+            )
+            .expect("set metric default");
+        let metric_default = with_metric.default_amount.expect("default amount");
+        assert_eq!(metric_default.unit.expect("metric unit").value, "kg");
+        assert!(!metric_default.is_archived);
+
         let with_preset = store
             .set_ingredient_default_amount(
                 plain.id,
                 Some(&IngredientDefaultAmountInput {
                     kind: IngredientDefaultAmountKind::QualitativePreset,
-                    id: preset.id,
+                    unit: None,
+                    qualitative_preset_id: Some(preset.id),
                 }),
             )
             .expect("set preset default");
@@ -6332,7 +6690,11 @@ mod tests {
                 plain.id,
                 Some(&IngredientDefaultAmountInput {
                     kind: IngredientDefaultAmountKind::Unit,
-                    id: 9_999,
+                    unit: Some(IngredientUnit {
+                        kind: IngredientUnitKind::CustomCount,
+                        value: "missing".into(),
+                    }),
+                    qualitative_preset_id: None,
                 }),
             )
             .is_err());

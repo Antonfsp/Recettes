@@ -23,10 +23,13 @@ type Settings = {
   exportTemplate: string
 }
 
-type IngredientDefaultAmount = {
+type IngredientDefaultAmountInput = {
   kind: 'unit' | 'qualitativePreset'
-  id: number
   unit: IngredientUnit | null
+  qualitativePresetId: number | null
+}
+
+type IngredientDefaultAmount = IngredientDefaultAmountInput & {
   qualitativeAmount: string | null
   isArchived: boolean
 }
@@ -123,7 +126,8 @@ function installTemporarySettingsDatabase() {
       id INTEGER PRIMARY KEY,
       name TEXT NOT NULL,
       archived INTEGER NOT NULL DEFAULT 0,
-      default_unit_id INTEGER,
+      default_unit_kind TEXT,
+      default_unit_value TEXT,
       default_qualitative_preset_id INTEGER
     );
     CREATE TABLE units (
@@ -473,31 +477,35 @@ function loadEvent(id: number) {
 function loadIngredient(id: number): Ingredient {
   const row = database.prepare(
     `SELECT id, name, archived,
-            default_unit_id AS unitId,
+            default_unit_kind AS unitKind,
+            default_unit_value AS unitValue,
             default_qualitative_preset_id AS presetId
      FROM ingredients WHERE id = ?`,
   ).get(id) as {
     id: number
     name: string
     archived: number
-    unitId: number | null
+    unitKind: string | null
+    unitValue: string | null
     presetId: number | null
   }
   if (!row) throw new Error(`Missing Ingredient ${id}`)
   let defaultAmount: IngredientDefaultAmount | null = null
-  if (row.unitId !== null) {
-    const unit = database.prepare(
-      'SELECT id, is_builtin AS isBuiltin, label, archived FROM units WHERE id = ?',
-    ).get(row.unitId) as { id: number; isBuiltin: number; label: string; archived: number }
+  if (row.unitKind !== null && row.unitValue !== null) {
+    const catalogUnit = row.unitKind === 'mass' || row.unitKind === 'volume'
+      ? undefined
+      : database.prepare(
+          'SELECT archived FROM units WHERE is_builtin = ? AND lower(trim(label)) = lower(trim(?))',
+        ).get(row.unitKind === 'builtInCount' ? 1 : 0, row.unitValue) as { archived: number } | undefined
     defaultAmount = {
       kind: 'unit',
-      id: unit.id,
       unit: {
-        kind: unit.isBuiltin === 1 ? 'builtInCount' : 'customCount',
-        value: unit.label,
+        kind: row.unitKind as IngredientUnit['kind'],
+        value: row.unitValue,
       },
+      qualitativePresetId: null,
       qualitativeAmount: null,
-      isArchived: unit.archived === 1,
+      isArchived: catalogUnit?.archived === 1,
     }
   } else if (row.presetId !== null) {
     const preset = database.prepare(
@@ -505,8 +513,8 @@ function loadIngredient(id: number): Ingredient {
     ).get(row.presetId) as { id: number; label: string; archived: number }
     defaultAmount = {
       kind: 'qualitativePreset',
-      id: preset.id,
       unit: null,
+      qualitativePresetId: preset.id,
       qualitativeAmount: preset.label,
       isArchived: preset.archived === 1,
     }
@@ -537,11 +545,14 @@ function unitReferenceCount(unit: Unit): number {
   const unitKind = unit.origin === 'builtInCount' ? 'built_in_count' : 'custom_count'
   const lineReferences = database.prepare(
     `SELECT COUNT(*) AS count FROM recipe_ingredient_lines
-     WHERE unit_kind = ? AND lower(trim(unit_value)) = lower(trim(?))`,
+     WHERE lower(replace(unit_kind, '_', '')) = lower(replace(?, '_', ''))
+       AND lower(trim(unit_value)) = lower(trim(?))`,
   ).get(unitKind, unit.label) as { count: number }
   const defaultReferences = database.prepare(
-    'SELECT COUNT(*) AS count FROM ingredients WHERE default_unit_id = ?',
-  ).get(unit.id) as { count: number }
+    `SELECT COUNT(*) AS count FROM ingredients
+     WHERE lower(replace(default_unit_kind, '_', '')) = lower(replace(?, '_', ''))
+       AND lower(trim(default_unit_value)) = lower(trim(?))`,
+  ).get(unitKind, unit.label) as { count: number }
   return lineReferences.count + defaultReferences.count
 }
 
@@ -911,29 +922,34 @@ function installTauriSettingsBridge() {
     if (command === 'create_ingredient') {
       const { name, defaultAmount } = args as {
         name: string
-        defaultAmount: { kind: 'unit' | 'qualitativePreset'; id: number } | null
+        defaultAmount: IngredientDefaultAmountInput | null
       }
-      const unitId = defaultAmount?.kind === 'unit' ? defaultAmount.id : null
-      const presetId = defaultAmount?.kind === 'qualitativePreset' ? defaultAmount.id : null
+      const unitKind = defaultAmount?.kind === 'unit' ? defaultAmount.unit?.kind ?? null : null
+      const unitValue = defaultAmount?.kind === 'unit' ? defaultAmount.unit?.value ?? null : null
+      const presetId = defaultAmount?.kind === 'qualitativePreset'
+        ? defaultAmount.qualitativePresetId
+        : null
       const result = database.prepare(
-        `INSERT INTO ingredients (name, default_unit_id, default_qualitative_preset_id)
-         VALUES (?, ?, ?)`,
-      ).run(name.trim(), unitId, presetId)
+        `INSERT INTO ingredients
+             (name, default_unit_kind, default_unit_value, default_qualitative_preset_id)
+         VALUES (?, ?, ?, ?)`,
+      ).run(name.trim(), unitKind, unitValue, presetId)
       return loadIngredient(Number(result.lastInsertRowid))
     }
 
     if (command === 'set_ingredient_default_amount') {
       const { id, defaultAmount } = args as {
         id: number
-        defaultAmount: { kind: 'unit' | 'qualitativePreset'; id: number } | null
+        defaultAmount: IngredientDefaultAmountInput | null
       }
       database.prepare(
         `UPDATE ingredients
-         SET default_unit_id = ?, default_qualitative_preset_id = ?
+         SET default_unit_kind = ?, default_unit_value = ?, default_qualitative_preset_id = ?
          WHERE id = ?`,
       ).run(
-        defaultAmount?.kind === 'unit' ? defaultAmount.id : null,
-        defaultAmount?.kind === 'qualitativePreset' ? defaultAmount.id : null,
+        defaultAmount?.kind === 'unit' ? defaultAmount.unit?.kind ?? null : null,
+        defaultAmount?.kind === 'unit' ? defaultAmount.unit?.value ?? null : null,
+        defaultAmount?.kind === 'qualitativePreset' ? defaultAmount.qualitativePresetId : null,
         id,
       )
       return loadIngredient(id)
@@ -1813,7 +1829,7 @@ describe('first-run experience', () => {
     await user.click(screen.getByRole('button', { name: 'Events' }))
     expect(await screen.findByRole('heading', { name: 'Family dinner' })).toBeVisible()
     expect(screen.getByText('Bread')).toBeVisible()
-    await user.click(screen.getByRole('button', { name: 'Edit Event' }))
+    await user.click(screen.getByRole('button', { name: 'Edit' }))
     const recipeSelect = screen.getByRole('combobox', { name: 'Choose a recipe' })
     await user.type(recipeSelect, 'Bread')
     expect(screen.queryByRole('option', { name: 'Bread' })).not.toBeInTheDocument()
@@ -1957,8 +1973,8 @@ describe('first-run experience', () => {
     database.exec(`
       INSERT INTO units (id, identity_key, label, is_builtin, archived)
         VALUES (100, 'custom:packet', 'packet', 0, 1);
-      INSERT INTO ingredients (id, name, archived, default_unit_id)
-        VALUES (1, 'Flour', 0, 100);
+      INSERT INTO ingredients (id, name, archived, default_unit_kind, default_unit_value)
+        VALUES (1, 'Flour', 0, 'customCount', 'packet');
       INSERT INTO qualitative_amount_presets (id, label, archived)
         VALUES (200, 'for garnish', 1);
     `)
@@ -1996,9 +2012,9 @@ describe('first-run experience', () => {
 
   it('creates Ingredients with default amounts and prefills them on Recipe lines', async () => {
     Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
-    const unitId = Number(database.prepare(
+    database.prepare(
       "INSERT INTO units (identity_key, label, is_builtin) VALUES ('custom:packet', 'packet', 0)",
-    ).run().lastInsertRowid)
+    ).run()
     const presetId = Number(database.prepare(
       "INSERT INTO qualitative_amount_presets (label) VALUES ('to taste')",
     ).run().lastInsertRowid)
@@ -2008,24 +2024,26 @@ describe('first-run experience', () => {
     await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
 
     await user.type(screen.getByRole('textbox', { name: 'New ingredient name' }), 'Flour')
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Default amount' }),
-      `unit:${unitId}`,
-    )
+    await user.click(screen.getByRole('combobox', { name: 'Default amount' }))
+    await user.click(screen.getByRole('option', { name: 'packet' }))
     await user.click(screen.getByRole('button', { name: 'Add ingredient' }))
     expect(await screen.findByText('Flour')).toBeVisible()
 
     await user.type(screen.getByRole('textbox', { name: 'New ingredient name' }), 'Salt')
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Default amount' }),
-      `preset:${presetId}`,
-    )
+    await user.click(screen.getByRole('combobox', { name: 'Default amount' }))
+    await user.click(screen.getByRole('option', { name: 'to taste' }))
     await user.click(screen.getByRole('button', { name: 'Add ingredient' }))
     expect(await screen.findByText('Salt')).toBeVisible()
 
     await user.type(screen.getByRole('textbox', { name: 'New ingredient name' }), 'Pepper')
     await user.click(screen.getByRole('button', { name: 'Add ingredient' }))
     expect(await screen.findByText('Pepper')).toBeVisible()
+
+    await user.type(screen.getByRole('textbox', { name: 'New ingredient name' }), 'Sugar')
+    await user.click(screen.getByRole('combobox', { name: 'Default amount' }))
+    await user.click(screen.getByRole('option', { name: 'kg' }))
+    await user.click(screen.getByRole('button', { name: 'Add ingredient' }))
+    expect(await screen.findByText('Sugar')).toBeVisible()
 
     await user.click(screen.getByRole('button', { name: 'Recipes' }))
     await user.click(await screen.findByRole('button', { name: 'Add a recipe' }))
@@ -2053,8 +2071,10 @@ describe('first-run experience', () => {
     await user.type(ingredientSearch, 'Pepper')
     await user.click(screen.getByRole('option', { name: 'Pepper' }))
     expect(screen.getByRole('combobox', { name: 'Amount type' })).toHaveTextContent('Numeric')
-    expect(screen.getByRole('combobox', { name: 'Unit' })).toHaveTextContent('g')
+    expect(screen.getByRole('combobox', { name: 'Unit' })).toHaveTextContent('No unit')
     expect(screen.queryByRole('textbox', { name: 'Qualitative amount' })).not.toBeInTheDocument()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Quantity' }), { target: { value: '3' } })
+    await user.click(screen.getByRole('button', { name: 'Add ingredient line' }))
 
     await user.click(screen.getByRole('button', { name: 'Save recipe' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
@@ -2074,6 +2094,12 @@ describe('first-run experience', () => {
               qualitativeAmount: 'as needed',
               unit: null,
             }),
+            expect.objectContaining({
+              ingredientId: 3,
+              quantity: '3',
+              qualitativeAmount: null,
+              unit: null,
+            }),
           ],
         }),
       }),
@@ -2082,20 +2108,24 @@ describe('first-run experience', () => {
       'SELECT default_qualitative_preset_id AS presetId FROM ingredients WHERE id = 2',
     ).get() as { presetId: number | null }
     expect(flourDefault.presetId).toBe(presetId)
+    const sugarDefault = database.prepare(
+      `SELECT default_unit_kind AS unitKind, default_unit_value AS unitValue
+       FROM ingredients WHERE name = 'Sugar'`,
+    ).get() as { unitKind: string | null; unitValue: string | null }
+    expect(sugarDefault).toEqual({ unitKind: 'mass', unitValue: 'kg' })
 
     await user.click(screen.getByRole('button', { name: 'Ingredients & Units' }))
     const saltRow = (await screen.findByText('Salt')).closest('li')!
     await user.click(within(saltRow).getByRole('button', { name: 'Rename Salt' }))
-    await user.selectOptions(
-      within(saltRow).getByRole('combobox', { name: 'Default amount' }),
-      `unit:${unitId}`,
-    )
+    await user.click(within(saltRow).getByRole('combobox', { name: 'Default amount' }))
+    await user.click(within(saltRow).getByRole('option', { name: 'packet' }))
     await user.click(within(saltRow).getByRole('button', { name: 'Save ingredient' }))
     await waitFor(() => {
       const saltDefault = database.prepare(
-        'SELECT default_unit_id AS unitId FROM ingredients WHERE id = 2',
-      ).get() as { unitId: number | null }
-      expect(saltDefault.unitId).toBe(unitId)
+        'SELECT default_unit_kind AS unitKind, default_unit_value AS unitValue FROM ingredients WHERE id = 2',
+      ).get() as { unitKind: string | null; unitValue: string | null }
+      expect(saltDefault.unitKind).toBe('customCount')
+      expect(saltDefault.unitValue).toBe('packet')
     })
   })
 

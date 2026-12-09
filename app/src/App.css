@@ -342,16 +342,11 @@
   gap: 16px;
 }
 
-.recipe-form-actions,
-.recipe-library-toolbar {
+.recipe-form-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.recipe-form-actions {
   justify-content: flex-start;
+  gap: 12px;
 }
 
 .recipe-error {
@@ -781,6 +776,11 @@
   left: 0;
 }
 
+.select-menu-options-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
 .select-menu-options li.select-menu-group {
   padding: 8px 10px 4px;
   border-top: 1px solid var(--border);
@@ -857,16 +857,13 @@
 }
 
 .ingredient-toolbar {
-  display: flex;
-  align-items: end;
-  flex-wrap: wrap;
+  display: grid;
   gap: 12px;
   margin-bottom: 8px;
 }
 
 .ingredient-search {
   display: grid;
-  flex: 1 1 240px;
   gap: 8px;
 }
 
@@ -888,7 +885,6 @@
 }
 
 .ingredient-toolbar .ingredient-create-form {
-  flex: 1 1 360px;
   max-width: none;
 }
 
@@ -936,6 +932,7 @@
   padding: 0 2px;
   border-bottom: 1px dashed var(--border);
   font-size: 14px;
+  break-inside: avoid;
 }
 
 .ingredient-index-row:last-child {
@@ -959,19 +956,28 @@
 }
 
 .ingredient-index-row:hover .ingredient-index-actions,
-.ingredient-index-row:focus-within .ingredient-index-actions {
+.ingredient-index-row:focus-within .ingredient-index-actions,
+.ingredient-catalog li:hover .ingredient-index-actions,
+.ingredient-catalog li:focus-within .ingredient-index-actions,
+.unit-manager .ingredient-index-actions {
   opacity: 1;
 }
 
 .ingredient-index-rename {
   display: flex;
   flex: 1;
-  align-items: center;
+  align-items: end;
   gap: 4px;
+}
+
+.ingredient-index-rename .select-menu {
+  flex: 0 1 150px;
+  min-width: 0;
 }
 
 .ingredient-index-rename input {
   width: 100%;
+  min-width: 120px;
   min-height: 30px;
   flex: 1;
   padding: 0 10px;
@@ -1510,7 +1516,61 @@
 .event-actions {
   display: flex;
   flex-wrap: wrap;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.event-action-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+}
+
+.event-action-group + .event-action-group {
+  margin-left: auto;
+  padding-left: 16px;
+  border-left: 1px solid var(--border);
+}
+
+.event-actions .button {
+  min-height: 34px;
+  flex: none;
+  padding-inline: 11px;
+  white-space: nowrap;
+}
+
+.event-actions .button svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.5;
+}
+
+.event-action-danger:hover,
+.event-action-danger:focus-visible {
+  border-color: rgb(168 62 62 / 35%);
+  color: var(--danger);
+}
+
+@media (max-width: 990px) {
+  .event-actions {
+    gap: 10px;
+  }
+
+  .event-action-group + .event-action-group {
+    padding-left: 10px;
+  }
+
+  .event-actions .button span {
+    display: none;
+  }
 }
 
 .event-services {
@@ -1630,9 +1690,7 @@
   max-width: 420px;
 }
 
-.default-amount-field select,
 .ingredient-create-form select,
-.ingredient-index-rename select,
 .ingredient-qualitative-fields input {
   min-height: 42px;
   padding: 0 12px;
@@ -1644,13 +1702,35 @@
   font-size: 14px;
 }
 
-.default-amount-field,
 .ingredient-qualitative-fields > label {
   display: grid;
   gap: 8px;
   color: var(--text-strong);
   font-size: 13px;
   font-weight: 600;
+}
+
+.ingredient-index-rename .select-menu-trigger {
+  min-height: 30px;
+  padding: 0 6px;
+  font-size: 13px;
+}
+
+.ingredient-index-rename .select-menu-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.ingredient-create-form .select-menu {
+  flex: 0 1 200px;
+  min-width: 0;
 }
 
 .ingredient-index-default {

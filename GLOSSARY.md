@@ -71,7 +71,7 @@ A Recipe or Ingredient removed from normal selection but retained while it is re
 _Avoid_: deleted item
 
 **Ingredient line**:
-An ingredient and its quantity and unit (or qualitative amount) within a recipe.
+An ingredient and its numeric quantity (with an optional unit) or qualitative amount within a recipe.
 _Avoid_: ingredient (when referring to the recipe-specific quantity)
 
 **Qualitative amount**:
