@@ -18,13 +18,13 @@ for later.
 
 ## Install Linux Mint
 
-Download `Recettes_0.5.0_amd64.deb` from the latest GitHub Release. Open the
+Download `Recettes_0.6.0_amd64.deb` from the latest GitHub Release. Open the
 download in Software Install or double-click it, then choose **Install**.
 Updates are manual: download and install a newer release when one is published.
 
 ## Install Windows
 
-Download `Recettes_0.5.0_x64-setup.exe` from the latest GitHub Release and run
+Download `Recettes_0.6.0_x64-setup.exe` from the latest GitHub Release and run
 it. The installer is not code-signed, so Windows SmartScreen may ask you to
 confirm before it runs. Updates are manual: download and install a newer release
 when one is published.
@@ -64,10 +64,10 @@ whenever a `v*` tag is pushed. To publish a release:
 3. Commit, tag, and push:
 
    ```sh
-   git commit -am "Prepare 0.5.0 release"
+   git commit -am "Prepare 0.6.0 release"
    git push origin main
-   git tag v0.5.0
-   git push origin v0.5.0
+   git tag v0.6.0
+   git push origin v0.6.0
    ```
 
 4. The `Release` workflow builds both platforms, uploads the installers to a

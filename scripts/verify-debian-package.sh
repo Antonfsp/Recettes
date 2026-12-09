@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PACKAGE="${1:-$ROOT/src-tauri/target/release/bundle/deb/Recettes_0.5.0_amd64.deb}"
+PACKAGE="${1:-$ROOT/src-tauri/target/release/bundle/deb/Recettes_0.6.0_amd64.deb}"
 
 test -f "$PACKAGE"
 test "$(dpkg-deb -f "$PACKAGE" Architecture)" = "amd64"
