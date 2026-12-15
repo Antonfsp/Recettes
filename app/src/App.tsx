@@ -1,4 +1,4 @@
-import { Fragment, type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react'
+import { Fragment, type DragEvent, type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import './App.css'
@@ -263,6 +263,7 @@ const copy = {
     copySuffix: ' (copy)',
     title: 'Title',
     titleRequired: 'Enter a recipe title.',
+    yieldRequired: 'Enter a positive whole-number yield.',
     description: 'Description',
     yield: 'Yield (servings)',
     prepTimeLabel: 'Prep',
@@ -285,7 +286,6 @@ const copy = {
     noSearchResults: 'No recipes match your search.',
     loadRecipesError: 'The recipe library could not be loaded.',
     saveRecipeError: 'The recipe could not be saved.',
-    recipeInUseError: 'A Recipe used by an Event must keep a yield and at least one ingredient line.',
     ingredientName: 'Ingredient name',
     ingredientNameRequired: 'Enter an Ingredient name.',
     newIngredientName: 'New ingredient name',
@@ -334,6 +334,9 @@ const copy = {
     eventNameRequired: 'Enter an Event name.',
     defaultGuestCount: 'Default guests',
     guestCountRequired: 'Enter a positive whole-number guest count.',
+    mealServiceNameRequired: 'Give every Meal service a name.',
+    courseNameRequired: 'Give every Course a name.',
+    requiredFieldsHint: 'Fields marked * are required to save.',
     addMealService: 'Add Meal service',
     mealServiceName: 'Meal-service name',
     mealServiceDateTime: 'Date and time',
@@ -342,7 +345,7 @@ const copy = {
     courseName: 'Course name',
     courseGuestCount: 'Course guest count',
     recipe: 'Recipe',
-    addRecipeToCourse: 'Add to course',
+    addRecipeToCourse: 'Add',
     recipeEntries: 'Recipe entries',
     recipeEntryGuestCount: 'Recipe-entry guest count',
     inheritedFromEvent: 'Inherited from event',
@@ -352,8 +355,9 @@ const copy = {
     moveServiceDown: 'Move service down',
     moveCourseUp: 'Move course up',
     moveCourseDown: 'Move course down',
-    moveRecipeUp: 'Move recipe up',
-    moveRecipeDown: 'Move recipe down',
+    removeMealService: 'Remove Meal service',
+    removeCourse: 'Remove Course',
+    reorderRecipe: 'Reorder recipe',
     exportEventPdf: 'Export Event PDF',
     exportRecipeSheet: 'Export Recipe Sheet',
     recipeSheetTitle: 'Export Recipe Sheet',
@@ -451,6 +455,7 @@ const copy = {
     copySuffix: ' (copie)',
     title: 'Titre',
     titleRequired: 'Saisissez un titre de recette.',
+    yieldRequired: 'Saisissez un rendement entier positif.',
     description: 'Description',
     yield: 'Rendement (couverts)',
     prepTimeLabel: 'Préparation',
@@ -473,7 +478,6 @@ const copy = {
     noSearchResults: 'Aucune recette ne correspond à votre recherche.',
     loadRecipesError: 'La bibliothèque de recettes n’a pas pu être chargée.',
     saveRecipeError: 'La recette n’a pas pu être enregistrée.',
-    recipeInUseError: 'Une recette utilisée par un événement doit garder un rendement et au moins un ingrédient.',
     ingredientName: 'Nom de l’ingrédient',
     ingredientNameRequired: 'Saisissez un nom d’ingrédient.',
     newIngredientName: 'Nom du nouvel ingrédient',
@@ -522,6 +526,9 @@ const copy = {
     eventNameRequired: 'Saisissez un nom d’événement.',
     defaultGuestCount: 'Couverts par défaut',
     guestCountRequired: 'Saisissez un nombre entier positif de couverts.',
+    mealServiceNameRequired: 'Donnez un nom à chaque service.',
+    courseNameRequired: 'Donnez un nom à chaque plat.',
+    requiredFieldsHint: 'Les champs marqués * sont obligatoires pour enregistrer.',
     addMealService: 'Ajouter un service',
     mealServiceName: 'Nom du service',
     mealServiceDateTime: 'Date et heure',
@@ -530,7 +537,7 @@ const copy = {
     courseName: 'Nom du plat',
     courseGuestCount: 'Couverts du plat',
     recipe: 'Recette',
-    addRecipeToCourse: 'Ajouter au plat',
+    addRecipeToCourse: 'Ajouter',
     recipeEntries: 'Entrées de recette',
     recipeEntryGuestCount: 'Couverts de la recette',
     inheritedFromEvent: 'Hérité de l’événement',
@@ -540,8 +547,9 @@ const copy = {
     moveServiceDown: 'Descendre le service',
     moveCourseUp: 'Monter le plat',
     moveCourseDown: 'Descendre le plat',
-    moveRecipeUp: 'Monter la recette',
-    moveRecipeDown: 'Descendre la recette',
+    removeMealService: 'Retirer le service',
+    removeCourse: 'Retirer le plat',
+    reorderRecipe: 'Réordonner la recette',
     exportEventPdf: 'Exporter l’événement en PDF',
     exportRecipeSheet: 'Exporter la feuille de recettes',
     recipeSheetTitle: 'Exporter la feuille de recettes',
@@ -994,6 +1002,11 @@ function App() {
       setRecipeError(text.titleRequired)
       return
     }
+    const recipeYield = parseGuestCount(recipeDraft.yield)
+    if (recipeYield === null) {
+      setRecipeError(text.yieldRequired)
+      return
+    }
 
     setSavingRecipe(true)
     setRecipeError(null)
@@ -1003,7 +1016,7 @@ function App() {
         recipe: {
           ...recipeDraft,
           description: recipeDraft.description || null,
-          yield: optionalNumber(recipeDraft.yield),
+          yield: recipeYield,
           prepTimeMinutes: optionalNumber(recipeDraft.prepTimeMinutes),
           cookTimeMinutes: optionalNumber(recipeDraft.cookTimeMinutes),
           steps: recipeDraft.steps.split('\n').map((step) => step.trim()).filter(Boolean),
@@ -1022,11 +1035,8 @@ function App() {
       setRecipeSearch('')
       setRecipeDraft(null)
       setActiveScreen('recipes')
-    } catch (saveError) {
-      const message = saveError instanceof Error ? saveError.message : String(saveError)
-      setRecipeError(
-        message.includes('used by an Event') ? text.recipeInUseError : text.saveRecipeError,
-      )
+    } catch {
+      setRecipeError(text.saveRecipeError)
     } finally {
       setSavingRecipe(false)
     }
@@ -1077,11 +1087,19 @@ function App() {
       return
     }
     for (const service of eventDraft.mealServices) {
+      if (!service.name.trim()) {
+        setEventError(text.mealServiceNameRequired)
+        return
+      }
       if (service.guestCount !== '' && parseGuestCount(service.guestCount) === null) {
         setEventError(text.guestCountRequired)
         return
       }
       for (const course of service.courses) {
+        if (!course.name.trim()) {
+          setEventError(text.courseNameRequired)
+          return
+        }
         if (course.guestCount !== '' && parseGuestCount(course.guestCount) === null) {
           setEventError(text.guestCountRequired)
           return
@@ -1621,9 +1639,10 @@ function App() {
               <h1 id="page-title">{recipeDraft?.id ? text.editRecipe : text.recipeEntryTitle}</h1>
             </div>
             {recipeDraft && (
-              <form className="recipe-form" onSubmit={handleSaveRecipe}>
+              <form className="recipe-form" noValidate onSubmit={handleSaveRecipe}>
+                <p className="form-required-hint">{text.requiredFieldsHint}</p>
                 <label>
-                  <span>{text.title}</span>
+                  <span>{text.title}<RequiredMark /></span>
                   <input
                     autoFocus
                     required
@@ -1641,11 +1660,12 @@ function App() {
                 </label>
                 <div className="recipe-form-grid">
                   <label>
-                    <span>{text.yield}</span>
+                    <span>{text.yield}<RequiredMark /></span>
                     <input
                       type="number"
                       min="1"
                       step="1"
+                      required
                       value={recipeDraft.yield}
                       onChange={(event) => setRecipeDraft({ ...recipeDraft, yield: event.target.value })}
                     />
@@ -2267,6 +2287,9 @@ function App() {
                           <div className="event-card-header">
                             <h3>{event.name}</h3>
                             <p>{formatServings(event.guestCount, language)}</p>
+                            {isEventIncomplete(event) && (
+                              <p className="recipe-status incomplete">{text.incomplete}</p>
+                            )}
                           </div>
                           <div className="event-actions">
                             <div className="event-action-group">
@@ -2393,9 +2416,10 @@ function App() {
             </div>
             {eventDraft && (
               <form className="event-form" noValidate onSubmit={handleSaveEvent}>
+                <p className="form-required-hint">{text.requiredFieldsHint}</p>
                 <div className="event-form-basics">
                   <label className="event-form-field">
-                    <span>{text.eventName}</span>
+                    <span>{text.eventName}<RequiredMark /></span>
                     <input
                       required
                       value={eventDraft.name}
@@ -2420,8 +2444,9 @@ function App() {
                       <legend>{service.name || `${text.mealService} ${serviceIndex + 1}`}</legend>
                       <div className="event-form-fields">
                         <label className="event-form-field">
-                          <span>{text.mealServiceName}</span>
+                          <span>{text.mealServiceName}<RequiredMark /></span>
                           <input
+                            required
                             value={service.name}
                             onChange={(change) => setEventDraft({
                               ...eventDraft,
@@ -2465,8 +2490,9 @@ function App() {
                             <legend>{course.name || `${text.course} ${courseIndex + 1}`}</legend>
                             <div className="event-form-fields">
                               <label className="event-form-field">
-                                <span>{text.courseName}</span>
+                                <span>{text.courseName}<RequiredMark /></span>
                                 <input
+                                  required
                                   value={course.name}
                                   onChange={(change) => setEventDraft({
                                     ...eventDraft,
@@ -2518,13 +2544,11 @@ function App() {
                                 entries: course.entries.map((entry, index) =>
                                   index === entryIndex ? { ...entry, ...changes } : entry),
                               }))}
-                              onMove={(entryIndex, offset) => updateCourse(serviceIndex, courseIndex, (course) => {
-                                const destination = entryIndex + offset
-                                if (destination < 0 || destination >= course.entries.length) return course
+                              onReorder={(fromIndex, toIndex) => updateCourse(serviceIndex, courseIndex, (course) => {
+                                if (fromIndex === toIndex) return course
                                 const entries = [...course.entries]
-                                const moved = entries[entryIndex]
-                                entries[entryIndex] = entries[destination]
-                                entries[destination] = moved
+                                const [moved] = entries.splice(fromIndex, 1)
+                                entries.splice(toIndex, 0, moved)
                                 return {
                                   ...course,
                                   entries: entries.map((entry, index) => ({ ...entry, position: index })),
@@ -2537,7 +2561,7 @@ function App() {
                                   .map((entry, index) => ({ ...entry, position: index })),
                               }))}
                             />
-                            <div className="event-editor-actions">
+                            <div className="event-editor-actions event-course-actions">
                               <ReorderIconButton
                                 direction="up"
                                 label={`${text.moveCourseUp}: ${course.name || `${text.course} ${courseIndex + 1}`}`}
@@ -2576,6 +2600,19 @@ function App() {
                                     } : item),
                                 })}
                               />
+                              <RemoveIconButton
+                                label={`${text.removeCourse}: ${course.name || `${text.course} ${courseIndex + 1}`}`}
+                                onClick={() => setEventDraft({
+                                  ...eventDraft,
+                                  mealServices: eventDraft.mealServices.map((item, index) =>
+                                    index === serviceIndex ? {
+                                      ...item,
+                                      courses: item.courses
+                                        .filter((_, entryIndex) => entryIndex !== courseIndex)
+                                        .map((entry, entryIndex) => ({ ...entry, position: entryIndex })),
+                                    } : item),
+                                })}
+                              />
                             </div>
                           </fieldset>
                         )
@@ -2610,6 +2647,15 @@ function App() {
                                 return item
                               })
                               .sort((left, right) => left.position - right.position),
+                          })}
+                        />
+                        <RemoveIconButton
+                          label={`${text.removeMealService}: ${service.name || `${text.mealService} ${serviceIndex + 1}`}`}
+                          onClick={() => setEventDraft({
+                            ...eventDraft,
+                            mealServices: eventDraft.mealServices
+                              .filter((_, index) => index !== serviceIndex)
+                              .map((item, index) => ({ ...item, position: index })),
                           })}
                         />
                       </div>
@@ -2909,6 +2955,18 @@ function parseGuestCount(value: string): number | null {
   return value !== '' && Number.isInteger(count) && count > 0 ? count : null
 }
 
+function isEventIncomplete(event: EventPlan): boolean {
+  return !event.name.trim()
+    || event.guestCount <= 0
+    || event.mealServices.some((service) =>
+      !service.name.trim()
+      || (service.guestCount !== null && service.guestCount <= 0)
+      || service.courses.some((course) =>
+        !course.name.trim()
+        || (course.guestCount !== null && course.guestCount <= 0)
+        || course.entries.some((entry) => entry.guestCount !== null && entry.guestCount <= 0)))
+}
+
 function formatIngredientAmount(line: RecipeIngredientLine, language: Language): string {
   if (line.qualitativeAmount) return line.qualitativeAmount
   if (!line.quantity) return ''
@@ -2999,6 +3057,7 @@ function RecipeList({
               key={recipe.id}
             >
               <h2>{recipe.title}</h2>
+              {!recipe.isComplete && <p className="recipe-status incomplete">{text.incomplete}</p>}
               {recipe.description && <p className="recipe-description">{recipe.description}</p>}
               {recipe.tags.length > 0 && (
                 <ul className="recipe-tags" aria-label={text.tags}>
@@ -3163,7 +3222,7 @@ function EventCourseEntries({
   idPrefix,
   onAdd,
   onChange,
-  onMove,
+  onReorder,
   onRemove,
 }: {
   entries: EventRecipeEntryInput[]
@@ -3174,13 +3233,15 @@ function EventCourseEntries({
   idPrefix: string
   onAdd: (recipeId: number) => void
   onChange: (entryIndex: number, changes: Partial<EventRecipeEntryInput>) => void
-  onMove: (entryIndex: number, offset: -1 | 1) => void
+  onReorder: (fromIndex: number, toIndex: number) => void
   onRemove: (entryIndex: number) => void
 }) {
   const [selectedRecipeId, setSelectedRecipeId] = useState('')
   const [recipeQuery, setRecipeQuery] = useState('')
   const [isRecipeListOpen, setIsRecipeListOpen] = useState(false)
   const [activeRecipeIndex, setActiveRecipeIndex] = useState(-1)
+  const [draggedIndex, setDraggedIndex] = useState<number | null>(null)
+  const [dropIndex, setDropIndex] = useState<number | null>(null)
   const matchingRecipes = recipes.filter((recipe) =>
     recipe.title.toLocaleLowerCase(language).includes(recipeQuery.trim().toLocaleLowerCase(language)),
   )
@@ -3228,8 +3289,40 @@ function EventCourseEntries({
     setRecipeQuery('')
   }
 
+  function startDragging(index: number, event: DragEvent<HTMLElement>) {
+    setDraggedIndex(index)
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', String(index))
+    }
+  }
+
+  function dragOverEntry(index: number, event: DragEvent<HTMLElement>) {
+    if (draggedIndex === null) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    const bounds = event.currentTarget.getBoundingClientRect()
+    const insertIndex = event.clientY > bounds.top + bounds.height / 2 ? index + 1 : index
+    if (dropIndex !== insertIndex) setDropIndex(insertIndex)
+  }
+
+  function dropEntry(event: DragEvent<HTMLElement>) {
+    event.preventDefault()
+    if (draggedIndex !== null && dropIndex !== null) {
+      const targetIndex = draggedIndex < dropIndex ? dropIndex - 1 : dropIndex
+      if (targetIndex !== draggedIndex) onReorder(draggedIndex, targetIndex)
+    }
+    stopDragging()
+  }
+
+  function stopDragging() {
+    setDraggedIndex(null)
+    setDropIndex(null)
+  }
+
   return (
-    <section className="event-entry-editor">
+    <fieldset className="event-entry-editor">
+      <legend>{text.recipes}</legend>
       <div className="event-add-recipe">
         <div className="event-recipe-picker">
           <label htmlFor={recipePickerId}>{text.chooseRecipe}</label>
@@ -3291,7 +3384,7 @@ function EventCourseEntries({
         </div>
         <button
           type="button"
-          className="button button-secondary"
+          className={`button ${selectedRecipeId ? 'button-primary' : 'button-secondary'}`}
           disabled={!selectedRecipeId}
           onClick={addEntry}
         >
@@ -3305,7 +3398,45 @@ function EventCourseEntries({
             ?? entry.recipeTitle
             ?? text.recipe
           return (
-            <li className="event-recipe-entry" key={entry.id ?? `new-${index}`}>
+            <li
+              className={[
+                'event-recipe-entry',
+                draggedIndex === index ? 'dragging' : '',
+                dropIndex === index ? 'drop-before' : '',
+                dropIndex === entries.length && index === entries.length - 1 ? 'drop-after' : '',
+              ].filter(Boolean).join(' ')}
+              key={entry.id ?? `new-${index}`}
+              onDragOver={(event) => dragOverEntry(index, event)}
+              onDrop={dropEntry}
+            >
+              <span
+                className="event-drag-handle"
+                role="button"
+                tabIndex={0}
+                draggable
+                aria-label={`${text.reorderRecipe}: ${recipeTitle}`}
+                title={`${text.reorderRecipe}: ${recipeTitle}`}
+                onDragStart={(event) => startDragging(index, event)}
+                onDragEnd={stopDragging}
+                onKeyDown={(event) => {
+                  if (event.key === 'ArrowUp' && index > 0) {
+                    event.preventDefault()
+                    onReorder(index, index - 1)
+                  } else if (event.key === 'ArrowDown' && index < entries.length - 1) {
+                    event.preventDefault()
+                    onReorder(index, index + 1)
+                  }
+                }}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                  <circle cx="9" cy="6" r="1.5" />
+                  <circle cx="15" cy="6" r="1.5" />
+                  <circle cx="9" cy="12" r="1.5" />
+                  <circle cx="15" cy="12" r="1.5" />
+                  <circle cx="9" cy="18" r="1.5" />
+                  <circle cx="15" cy="18" r="1.5" />
+                </svg>
+              </span>
               <strong title={recipeTitle}>{recipeTitle}</strong>
               <EventGuestCountField
                 id={`${idPrefix}-recipe-${index}-guest-count`}
@@ -3317,29 +3448,15 @@ function EventCourseEntries({
                 compact
                 onChange={(value) => onChange(index, { guestCount: value })}
               />
-              <div className="event-item-actions">
-                <ReorderIconButton
-                  direction="up"
-                  disabled={index === 0}
-                  label={`${text.moveRecipeUp}: ${recipeTitle}`}
-                  onClick={() => onMove(index, -1)}
-                />
-                <ReorderIconButton
-                  direction="down"
-                  disabled={index === entries.length - 1}
-                  label={`${text.moveRecipeDown}: ${recipeTitle}`}
-                  onClick={() => onMove(index, 1)}
-                />
-                <RemoveRecipeButton
-                  label={`${text.remove} ${recipeTitle}`}
-                  onClick={() => onRemove(index)}
-                />
-              </div>
+              <RemoveIconButton
+                label={`${text.remove} ${recipeTitle}`}
+                onClick={() => onRemove(index)}
+              />
             </li>
           )
         })}
       </ol>
-    </section>
+    </fieldset>
   )
 }
 
@@ -3369,7 +3486,10 @@ function EventGuestCountField({
 
   return (
     <div className={`event-form-field event-guest-count-field${compact ? ' compact' : ''}`}>
-      <label className={compact ? 'sr-only' : undefined} htmlFor={id}>{label}</label>
+      <label className={compact ? 'sr-only' : undefined} htmlFor={id}>
+        {label}
+        {required && <span className="required-mark" aria-hidden="true"> *</span>}
+      </label>
       <div className="event-number-input">
         <input
           id={id}
@@ -3593,6 +3713,10 @@ function EventRecipeSheetDialog({
   )
 }
 
+function RequiredMark() {
+  return <span className="required-mark" aria-hidden="true"> *</span>
+}
+
 function ReorderIconButton({
   direction,
   label,
@@ -3622,7 +3746,7 @@ function ReorderIconButton({
   )
 }
 
-function RemoveRecipeButton({ label, onClick }: { label: string; onClick: () => void }) {
+function RemoveIconButton({ label, onClick }: { label: string; onClick: () => void }) {
   return (
     <button
       type="button"

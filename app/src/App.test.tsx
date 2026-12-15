@@ -341,7 +341,7 @@ function loadRecipe(id: number): Recipe {
     tags: tags.map(({ text }) => text),
     ingredientLines: lines,
     ingredientLineCount: lines.length,
-    isComplete: recipeYield !== null && recipeYield > 0 && lines.length > 0,
+    isComplete: recipeYield !== null && recipeYield > 0,
   }
 }
 
@@ -640,16 +640,8 @@ function installTauriSettingsBridge() {
 
     if (command === 'save_recipe') {
       const { recipe } = args as { recipe: RecipeInput }
-      const willBeComplete = recipe.yield !== null
-        && recipe.yield > 0
-        && recipe.ingredientLines.length > 0
-      if (!willBeComplete && recipe.id !== null) {
-        const reference = database.prepare(
-          'SELECT 1 FROM event_recipe_entries WHERE recipe_id = ? LIMIT 1',
-        ).get(recipe.id)
-        if (reference) {
-          throw new Error('A Recipe used by an Event must keep a yield and at least one ingredient line.')
-        }
+      if (recipe.yield === null || recipe.yield <= 0) {
+        throw new Error('Recipe yield is required and must be a positive whole number.')
       }
       let id = recipe.id
       if (id === null) {
@@ -1233,6 +1225,8 @@ describe('first-run experience', () => {
 
       const completeCard = screen.getByRole('heading', { name: 'Complete bread' }).closest('article')!
       const incompleteCard = screen.getByRole('heading', { name: 'Incomplete soup' }).closest('article')!
+      expect(within(incompleteCard).getByText('Incomplete')).toBeVisible()
+      expect(within(completeCard).queryByText('Incomplete')).not.toBeInTheDocument()
       expect(within(completeCard).queryByRole('button', { name: 'Edit recipe' }))
         .not.toBeInTheDocument()
       expect(within(completeCard).queryByRole('button', { name: 'Archive' }))
@@ -1281,7 +1275,7 @@ describe('first-run experience', () => {
       expect(await screen.findByRole('alert')).toHaveTextContent('The PDF could not be exported.')
     })
 
-    it('saves a title-only Recipe as incomplete and keeps it after reopening the app', async () => {
+    it('requires a yield before saving a Recipe and keeps it after reopening the app', async () => {
       const user = userEvent.setup()
       const renderApp = () => render(<App />)
       renderApp()
@@ -1290,19 +1284,28 @@ describe('first-run experience', () => {
       await user.type(screen.getByRole('textbox', { name: 'Titre' }), 'Soupe aux légumes')
       await user.click(screen.getByRole('button', { name: 'Enregistrer la recette' }))
 
+      expect(screen.getByRole('alert')).toHaveTextContent('Saisissez un rendement entier positif.')
+      expect(invoke).not.toHaveBeenCalledWith('save_recipe', expect.anything())
+
+      fireEvent.change(screen.getByRole('spinbutton', { name: 'Rendement (couverts)' }), {
+        target: { value: '4' },
+      })
+      await user.click(screen.getByRole('button', { name: 'Enregistrer la recette' }))
+
       expect(await screen.findByRole('heading', { name: 'Soupe aux légumes' })).toBeVisible()
       const savedCard = screen.getByRole('heading', { name: 'Soupe aux légumes' }).closest('article')!
       await user.click(within(savedCard).getByRole('button', {
         name: 'Ouvrir les détails de la recette: Soupe aux légumes',
       }))
-      expect(within(await screen.findByRole('dialog')).getByText('Incomplète')).toBeVisible()
+      const savedDialog = await screen.findByRole('dialog')
+      expect(within(savedDialog).getByText('Complète')).toBeVisible()
       expect(invoke).toHaveBeenCalledWith(
         'save_recipe',
         expect.objectContaining({
           recipe: expect.objectContaining({
             title: 'Soupe aux légumes',
             description: null,
-            yield: null,
+            yield: 4,
             steps: [],
             tags: [],
           }),
@@ -1316,7 +1319,7 @@ describe('first-run experience', () => {
       await user.click(within(reopenedCard).getByRole('button', {
         name: 'Ouvrir les détails de la recette: Soupe aux légumes',
       }))
-      expect(within(await screen.findByRole('dialog')).getByText('Incomplète')).toBeVisible()
+      expect(within(await screen.findByRole('dialog')).getByText('Complète')).toBeVisible()
     })
 
     it('sorts the library alphabetically and searches titles without case sensitivity', async () => {
@@ -2216,6 +2219,22 @@ describe('first-run experience', () => {
     })
   })
 
+  it('tags an Event with an unnamed Meal service as incomplete', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    database.exec(`
+      INSERT INTO events (id, name, guest_count) VALUES (1, 'Legacy dinner', 4);
+      INSERT INTO meal_services (id, event_id, name, guest_count, position) VALUES
+        (1, 1, '', NULL, 0);
+    `)
+
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recipes' })
+    fireEvent.click(screen.getByRole('button', { name: 'Events' }))
+
+    const eventCard = (await screen.findByRole('heading', { name: 'Legacy dinner' })).closest('article')!
+    expect(within(eventCard).getByText('Incomplete')).toBeVisible()
+  })
+
   it('creates an Event with a named Meal service and Course', async () => {
     const user = userEvent.setup()
     render(<App />)
@@ -2234,6 +2253,34 @@ describe('first-run experience', () => {
     expect(await screen.findByRole('heading', { name: 'Dîner d’été' })).toBeVisible()
     expect(screen.getByText('Dîner')).toBeVisible()
     expect(screen.getByText('Plat')).toBeVisible()
+  })
+
+  it('removes a Course and a Meal service from an Event draft', async () => {
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Recettes' })
+
+    await user.click(screen.getByRole('button', { name: 'Événements' }))
+    await user.click(screen.getByRole('button', { name: 'Planifier un événement' }))
+    await user.type(screen.getByRole('textbox', { name: 'Nom de l’événement' }), 'Dîner d’été')
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Couverts par défaut' }), { target: { value: '12' } })
+    await user.click(screen.getByRole('button', { name: 'Ajouter un service' }))
+    await user.type(screen.getByRole('textbox', { name: 'Nom du service' }), 'Dîner')
+    await user.click(screen.getByRole('button', { name: 'Ajouter un plat' }))
+    await user.type(screen.getByRole('textbox', { name: 'Nom du plat' }), 'Entrée')
+    await user.click(screen.getByRole('button', { name: 'Ajouter un plat' }))
+    await user.type(screen.getAllByRole('textbox', { name: 'Nom du plat' })[1], 'Plat principal')
+
+    await user.click(screen.getByRole('button', { name: 'Retirer le plat: Entrée' }))
+    expect(screen.queryByDisplayValue('Entrée')).not.toBeInTheDocument()
+    expect(screen.getByDisplayValue('Plat principal')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Retirer le service: Dîner' }))
+    expect(screen.queryByRole('textbox', { name: 'Nom du service' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'Nom du plat' })).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Enregistrer l’événement' }))
+    expect(await screen.findByRole('heading', { name: 'Dîner d’été' })).toBeVisible()
   })
 
   it('adds, repeats and reorders complete Recipes in a Course', async () => {
@@ -2275,14 +2322,16 @@ describe('first-run experience', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Enter a positive whole-number guest count.')
     fireEvent.change(courseCount, { target: { value: '' } })
     const recipeSelect = within(course).getByRole('combobox', { name: 'Choose a recipe' })
-    const addRecipe = within(course).getByRole('button', { name: 'Add to course' })
+    const addRecipe = within(course).getByRole('button', { name: 'Add' })
     expect(addRecipe).toBeDisabled()
+    expect(addRecipe).toHaveClass('button-secondary')
     await user.type(recipeSelect, 'Unfinished')
     expect(within(course).queryByRole('option', { name: 'Unfinished' })).not.toBeInTheDocument()
     await user.clear(recipeSelect)
     await user.type(recipeSelect, 'Bread')
     await user.click(within(course).getByRole('option', { name: 'Bread' }))
     expect(addRecipe).toBeEnabled()
+    expect(addRecipe).toHaveClass('button-primary')
     await user.click(addRecipe)
     expect(addRecipe).toBeDisabled()
     await user.type(recipeSelect, 'Soup')
@@ -2291,11 +2340,18 @@ describe('first-run experience', () => {
 
     const entries = within(course).getByRole('list', { name: 'Recipe entries' })
     expect(within(entries).getAllByRole('listitem')).toHaveLength(2)
-    await user.click(within(within(entries).getAllByRole('listitem')[1]).getByRole('button', { name: 'Move recipe up: Soup' }))
+    const [breadItem, soupItem] = within(entries).getAllByRole('listitem')
+    fireEvent.dragStart(within(breadItem).getByRole('button', { name: 'Reorder recipe: Bread' }))
+    fireEvent.dragOver(soupItem)
+    expect(soupItem).toHaveClass('drop-before')
+    fireEvent(soupItem, new MouseEvent('dragover', { bubbles: true, cancelable: true, clientY: 15 }))
+    expect(soupItem).toHaveClass('drop-after')
+    fireEvent.drop(soupItem)
     const moved = within(entries).getAllByRole('listitem')
     expect(moved[0]).toHaveTextContent('Soup')
+    expect(moved[1]).toHaveTextContent('Bread')
     expect(moved[0]).toHaveClass('event-recipe-entry')
-    expect(within(entries).getByRole('button', { name: 'Move recipe down: Soup' })).toBeEnabled()
+    expect(within(moved[0]).getByRole('button', { name: 'Reorder recipe: Soup' })).toBeInTheDocument()
     expect(within(moved[0]).getByRole('button', { name: 'Remove Soup' })).toBeInTheDocument()
     const recipeGuestCount = within(moved[0]).getByRole('spinbutton', { name: /Recipe-entry guest count/ })
     expect(recipeGuestCount).toHaveAttribute('min', '1')
@@ -2433,7 +2489,7 @@ describe('first-run experience', () => {
     const recipeSearch = within(course).getByRole('combobox', { name: 'Choose a recipe' })
     await user.type(recipeSearch, 'Bread')
     await user.click(within(course).getByRole('option', { name: 'Bread' }))
-    await user.click(within(course).getByRole('button', { name: 'Add to course' }))
+    await user.click(within(course).getByRole('button', { name: 'Add' }))
     fireEvent.change(within(course).getByRole('spinbutton', { name: /Recipe-entry guest count/ }), {
       target: { value: '0' },
     })
@@ -2502,9 +2558,7 @@ describe('first-run experience', () => {
     })
     await user.click(screen.getByRole('button', { name: 'Save recipe' }))
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'A Recipe used by an Event must keep a yield and at least one ingredient line.',
-    )
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a positive whole-number yield.')
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(await screen.findByRole('heading', { name: 'Bread' })).toBeVisible()
     const restoredBreadCard = screen.getByRole('heading', { name: 'Bread' }).closest('article')!

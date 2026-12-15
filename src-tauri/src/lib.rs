@@ -1479,11 +1479,8 @@ impl RecipeStore {
         if input.title.trim().is_empty() {
             return Err("Recipe title is required.".into());
         }
-        if input
-            .recipe_yield
-            .is_some_and(|yield_count| yield_count <= 0)
-        {
-            return Err("Recipe yield must be a positive whole number.".into());
+        if !input.recipe_yield.is_some_and(|yield_count| yield_count > 0) {
+            return Err("Recipe yield is required and must be a positive whole number.".into());
         }
         if input
             .prep_time_minutes
@@ -1542,26 +1539,6 @@ impl RecipeStore {
                 .map_err(|error| error.to_string())?;
             transaction.last_insert_rowid()
         };
-
-        let will_be_complete = input
-            .recipe_yield
-            .is_some_and(|yield_count| yield_count > 0)
-            && !ingredient_lines.is_empty();
-        if !will_be_complete && input.id.is_some() {
-            let referenced: bool = transaction
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM event_recipe_entries WHERE recipe_id = ?1)",
-                    [id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| error.to_string())?;
-            if referenced {
-                return Err(
-                    "A Recipe used by an Event must keep a yield and at least one ingredient line."
-                        .into(),
-                );
-            }
-        }
 
         transaction
             .execute("DELETE FROM recipe_steps WHERE recipe_id = ?1", [id])
@@ -1665,8 +1642,7 @@ impl RecipeStore {
             tags,
             ingredient_lines,
             ingredient_line_count,
-            is_complete: recipe_yield.is_some_and(|yield_count| yield_count > 0)
-                && ingredient_line_count > 0,
+            is_complete: recipe_yield.is_some_and(|yield_count| yield_count > 0),
         })
     }
 
@@ -1880,14 +1856,12 @@ impl EventStore {
         for service in &input.meal_services {
             for course in &service.courses {
                 for entry in &course.entries {
-                    let (recipe_yield, line_count): (Option<i64>, i64) = transaction.query_row(
-                        "SELECT r.recipe_yield,
-                                (SELECT COUNT(*) FROM recipe_ingredient_lines WHERE recipe_id = r.id)
-                         FROM recipes r WHERE r.id = ?1",
+                    let recipe_yield: Option<i64> = transaction.query_row(
+                        "SELECT recipe_yield FROM recipes WHERE id = ?1",
                         [entry.recipe_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| row.get(0),
                     ).map_err(|error| error.to_string())?;
-                    if !recipe_yield.is_some_and(|yield_count| yield_count > 0) || line_count == 0 {
+                    if !recipe_yield.is_some_and(|yield_count| yield_count > 0) {
                         return Err("Only complete Recipes can be added to an Event.".into());
                     }
                 }
@@ -3470,10 +3444,10 @@ fn export_recipe_pdf_to_connection(
         )
         .map_err(|error| error.to_string())?;
     let yield_count = recipe_yield.ok_or("This Recipe is incomplete.")?;
-    let lines = RecipeStore::load_ingredient_lines(connection, recipe_id)?;
-    if yield_count <= 0 || lines.is_empty() {
+    if yield_count <= 0 {
         return Err("This Recipe is incomplete.".into());
     }
+    let lines = RecipeStore::load_ingredient_lines(connection, recipe_id)?;
     let steps = load_recipe_steps(connection, recipe_id)?;
     let tags = load_recipe_tags(connection, recipe_id)?;
 
@@ -3594,9 +3568,6 @@ fn export_event_recipe_pdf_to_connection(
     }
 
     let lines = RecipeStore::load_ingredient_lines(connection, recipe_id)?;
-    if lines.is_empty() {
-        return Err("This Recipe is incomplete.".into());
-    }
     let steps = load_recipe_steps(connection, recipe_id)?;
     let tags = load_recipe_tags(connection, recipe_id)?;
 
@@ -4049,7 +4020,7 @@ fn export_event_recipes_sheet_pdf_to_connection(
     for recipe_id in ordered_recipe_ids {
         let recipe = RecipeStore::load(connection, recipe_id)?;
         let recipe_yield = recipe.recipe_yield.ok_or("This Recipe is incomplete.")?;
-        if recipe_yield <= 0 || recipe.ingredient_lines.is_empty() {
+        if recipe_yield <= 0 {
             return Err("This Recipe is incomplete.".into());
         }
         let ingredients = recipe
@@ -5766,18 +5737,20 @@ mod tests {
         });
         assert!(cleared_yield.is_err());
 
-        let cleared_lines = recipe_store.save(RecipeInput {
-            id: Some(recipe.id),
-            title: recipe.title.clone(),
-            description: None,
-            recipe_yield: Some(2),
-            prep_time_minutes: None,
-            cook_time_minutes: None,
-            steps: vec![],
-            tags: vec![],
-            ingredient_lines: vec![],
-        });
-        assert!(cleared_lines.is_err());
+        let cleared_lines = recipe_store
+            .save(RecipeInput {
+                id: Some(recipe.id),
+                title: recipe.title.clone(),
+                description: None,
+                recipe_yield: Some(2),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![],
+            })
+            .expect("clear ingredient lines on a referenced Recipe");
+        assert!(cleared_lines.is_complete);
 
         recipe_store
             .save(RecipeInput {
@@ -5811,7 +5784,7 @@ mod tests {
     }
 
     #[test]
-    fn event_entries_reject_recipes_without_a_yield_or_ingredient_lines() {
+    fn event_entries_reject_recipes_without_a_yield() {
         let temporary_directory = tempfile::tempdir().expect("create temporary directory");
         let database_path = temporary_directory.path().join("settings.sqlite");
         let recipe_store = RecipeStore::new(&database_path);
@@ -5819,10 +5792,10 @@ mod tests {
         recipe_store.initialize().expect("initialize recipes");
         event_store.initialize().expect("initialize events");
 
-        let incomplete = recipe_store
+        let complete_without_lines = recipe_store
             .save(RecipeInput {
                 id: None,
-                title: "Unfinished soup".into(),
+                title: "Soup".into(),
                 description: None,
                 recipe_yield: Some(4),
                 prep_time_minutes: None,
@@ -5831,9 +5804,10 @@ mod tests {
                 tags: vec![],
                 ingredient_lines: vec![],
             })
-            .expect("save incomplete Recipe");
+            .expect("save Recipe without ingredient lines");
+        assert!(complete_without_lines.is_complete);
 
-        let save = event_store.save(EventInput {
+        let event_input = |recipe_id: i64| EventInput {
             id: None,
             name: "Dinner".into(),
             guest_count: 4,
@@ -5850,15 +5824,27 @@ mod tests {
                     position: 0,
                     entries: vec![EventRecipeEntryInput {
                         id: None,
-                        recipe_id: incomplete.id,
+                        recipe_id,
                         guest_count: None,
                         position: 0,
                     }],
                 }],
             }],
-        });
-        assert!(save.is_err());
-        assert!(event_store.list().expect("list Events").is_empty());
+        };
+
+        event_store
+            .save(event_input(complete_without_lines.id))
+            .expect("add complete Recipe without ingredient lines");
+
+        let incomplete_id = {
+            let connection = recipe_store.connection().expect("open recipes");
+            connection
+                .execute("INSERT INTO recipes (title) VALUES ('Unfinished soup')", [])
+                .expect("insert Recipe without yield");
+            connection.last_insert_rowid()
+        };
+        assert!(event_store.save(event_input(incomplete_id)).is_err());
+        assert_eq!(event_store.list().expect("list Events").len(), 1);
     }
 
     #[test]
@@ -5941,7 +5927,7 @@ mod tests {
                 id: None,
                 title: "Tarte aux pommes".into(),
                 description: None,
-                recipe_yield: None,
+                recipe_yield: Some(2),
                 prep_time_minutes: None,
                 cook_time_minutes: None,
                 steps: vec![],
@@ -5957,7 +5943,7 @@ mod tests {
         assert_eq!(recipes[0], saved);
         assert_eq!(recipes[0].steps, ["Couper les légumes", "Laisser mijoter"]);
         assert_eq!(recipes[0].tags, ["hiver", "facile"]);
-        assert!(!recipes[0].is_complete);
+        assert!(recipes[0].is_complete);
 
         let all_recipes = reopened_store.list(None).expect("list recipes");
         assert_eq!(all_recipes.len(), 2);
@@ -6109,7 +6095,7 @@ mod tests {
                 id: None,
                 title: "Unused recipe".into(),
                 description: None,
-                recipe_yield: None,
+                recipe_yield: Some(1),
                 prep_time_minutes: None,
                 cook_time_minutes: None,
                 steps: vec!["Remove with the archived Recipe".into()],
@@ -6714,7 +6700,7 @@ mod tests {
                 id: None,
                 title: "Soupe".into(),
                 description: None,
-                recipe_yield: None,
+                recipe_yield: Some(1),
                 prep_time_minutes: None,
                 cook_time_minutes: None,
                 steps: vec![],
@@ -6722,7 +6708,7 @@ mod tests {
                 ingredient_lines: vec![],
             })
             .expect("save recipe");
-        assert!(!saved.is_complete);
+        assert!(saved.is_complete);
 
         let updated = store
             .save(RecipeInput {
@@ -6742,7 +6728,7 @@ mod tests {
         assert_eq!(updated.recipe_yield, Some(2));
         assert_eq!(updated.steps, ["Étape 1"]);
         assert_eq!(updated.tags, ["rapide"]);
-        assert!(!updated.is_complete);
+        assert!(updated.is_complete);
         assert!(store
             .save(RecipeInput {
                 id: None,
@@ -6762,6 +6748,19 @@ mod tests {
                 title: "Invalid yield".into(),
                 description: None,
                 recipe_yield: Some(0),
+                prep_time_minutes: None,
+                cook_time_minutes: None,
+                steps: vec![],
+                tags: vec![],
+                ingredient_lines: vec![],
+            })
+            .is_err());
+        assert!(store
+            .save(RecipeInput {
+                id: None,
+                title: "Missing yield".into(),
+                description: None,
+                recipe_yield: None,
                 prep_time_minutes: None,
                 cook_time_minutes: None,
                 steps: vec![],
@@ -6966,7 +6965,7 @@ mod tests {
                     id: None,
                     title: title.into(),
                     description: None,
-                    recipe_yield: None,
+                    recipe_yield: Some(1),
                     prep_time_minutes: None,
                     cook_time_minutes: None,
                     steps: vec![],

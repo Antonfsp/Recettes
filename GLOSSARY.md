@@ -9,7 +9,7 @@ A chef’s named cooking record, with its ingredient lines, serving yield, and p
 _Avoid_: dish, entry (when referring to the reusable library item)
 
 **Incomplete Recipe**:
-A Recipe that does not yet have both a positive whole-number yield and at least one ingredient line, so it is not yet eligible for an Event.
+A Recipe that does not yet have a positive whole-number yield, so it cannot be saved or used in an Event.
 _Avoid_: draft (unless a distinct draft state is later introduced)
 
 **Recipe duplicate**:
